@@ -187,8 +187,15 @@ ten_megabytes_under_loss_and_reordering()
     val link = Link(3, 10, 5_000, 2_000)
     var s = connect(transport(), transport(), link, link, 11)
 
-    transfer(&s, 10 * 1024 * 1024, 5, 600_000_000)
+    val total = 10 * 1024 * 1024
+    val took = transfer(&s, total, 5, 600_000_000)
+    var carried: usize = 0
 
+    for d in s.log.view()
+        if d.from_client && !d.lost then carried += d.bytes.len()
+
+    assert(carried > total, s"the client's datagrams that arrived carried ${carried} bytes, not all ${total}")
+    assert(took > 0, "the transfer took simulated time")
     assert(s.client.lost_packets > 0, "the network lost packets")
 
 @test
@@ -579,6 +586,34 @@ a_writer_stops_at_the_window_and_resumes_on_credit()
     assert(events_of(c).view().contains(Event.Writable(id)), "credit came back")
     assert_eq(c.write(id, body.view()[1000..], false).unwrap(), 500)
 
+// The connection window binds writes across streams, each well within its own window.
+@test
+a_writer_stops_at_the_connection_window_and_resumes_on_credit()
+    val tight = windows(1000, 1500)
+    var s = connect(tight, tight, perfect_link(), perfect_link(), 1)
+    val c = s.client
+    val v = s.srv()
+    val a = c.open_uni().unwrap()
+    val b = c.open_uni().unwrap()
+    val body = pattern(1000, 4)
+
+    assert_eq(c.write(a, body.view(), false).unwrap(), 1000)
+    assert_eq(c.write(b, body.view(), false).unwrap(), 500)
+    assert(c.write(b, body.view()[500..], false) == Err(StreamError.Blocked), "the connection window is used up")
+
+    settle(&s)
+    assert(v.is_established(), "nothing past MAX_DATA reached the server")
+    assert(c.streams.send.blocked_at == Some(1500) && !c.streams.send.blocked_pending, "DATA_BLOCKED was sent")
+
+    var out = [u8(0); 1000]
+
+    assert_eq(v.read(a, out[..]).unwrap().len, 1000)
+    settle(&s)
+    assert(events_of(c).view().contains(Event.Writable(b)), "connection credit came back")
+    assert_eq(c.write(b, body.view()[500..], false).unwrap(), 500)
+    settle(&s)
+    assert(v.is_established(), "the rest arrived within the new limit")
+
 // -- stream limits (RFC 9000 §4.6) -----------------------------------------------------------------
 
 private limits(from_client: bool, fs: []const Frame, code: u64)
@@ -616,6 +651,30 @@ the_last_stream_within_the_limit_opens_every_one_below()
     val events = wv.take(s.srv())
 
     assert(events.len() >= 2 && events[0] == Event.StreamOpened(0) && events[1] == Event.StreamOpened(4), "streams 0 and 4 open, in order")
+    assert(!events.view().contains(Event.StreamOpened(8)), "stream 8, past the limit, is not opened")
+    assert(s.srv().streams.index.get(8).is_none(), "stream 8 has no slot")
+
+// A frame for a stream opens exactly the peer's streams up to it, each announced once: one below a
+// stream already opened opens nothing more, and one above opens only the gap.
+@test
+implicit_opening_announces_each_stream_once()
+    var s = connected()
+    var wv = watch(true)
+
+    inject(&s, true, frames([Frame.Stream(8, 0, "a".bytes, false)][..]).view())
+    settle(&s)
+    inject(&s, true, frames([Frame.Stream(4, 0, "b".bytes, false)][..]).view())
+    settle(&s)
+    inject(&s, true, frames([Frame.Stream(12, 0, "c".bytes, false)][..]).view())
+    settle(&s)
+
+    var opened: Buf[u64] = buf()
+
+    for e in wv.take(s.srv()).view()
+        if e is StreamOpened(id) then opened.push(id)
+
+    assert(opened.view() == [0u64, 4, 8, 12][..], s"opened ${opened.len()} streams, not 0, 4, 8 and 12")
+    assert(s.srv().streams.index.get(16).is_none(), "stream 16 has no slot")
 
 @test
 streams_blocked_and_max_streams()

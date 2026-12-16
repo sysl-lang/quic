@@ -340,7 +340,7 @@ impl Connection
         if n >= self.streams.peer_opened[dir]
             if n >= self.streams.peer_limit[dir] then return Err(StreamLimitError)
 
-            for k in self.streams.peer_opened[dir]..n + 1
+            for k in self.streams.peer_opened[dir]..n
                 val sid = nth_stream(k, dir, self.role == Side.Client)
 
                 self.add_slot(sid)

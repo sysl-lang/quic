@@ -1,6 +1,7 @@
 module sh.sysl.quic
 
 import sysl.buf.{Buf, buf}
+import sysl.math.{max, min}
 
 // Loss detection and recovery (RFC 9002 §§5–6), transcribed from Appendix A function by function:
 // `OnPacketSent` is `on_packet_sent`, `OnAckReceived` is `on_ack_frame`, `UpdateRtt` is
@@ -112,36 +113,83 @@ detect_lost(sp: *PacketSpace, rtt: Rtt, now: u64, lost: *Buf[SentPacket])
     end while
 end detect_lost
 
-// §7.6.2: whether `lost`, packets of one space in packet-number order, include two ack-eliciting
-// packets sent more than `duration` apart with every packet between them lost too. Packets sent
-// before the first RTT sample, at `first_sample`, do not count; with no sample there is no
-// persistent congestion.
-persistent_congestion(lost: []const SentPacket, duration: u64, first_sample: Option[u64]) -> bool
-    val since = first_sample match
-        Some(t) -> t
-        None -> return false
+// What persistent congestion is judged on (§7.6.2), every packet-number space together, since
+// losses in different spaces count alike: the send times of the ack-eliciting packets declared
+// lost and of the packets acknowledged, each kept in order. Persistent congestion is two lost
+// ack-eliciting packets sent more than the persistent-congestion duration apart with no packet
+// sent between them acknowledged.
+struct LossHistory
+    lost: Buf[u64]
+    acked: Buf[u64]
 
-    var start: Option[u64] = None
-    var prev: Option[u62] = None
+    // An ack-eliciting packet sent at `time` was declared lost.
+    note_lost(*self, time: u64) = insert_sorted(&self.lost, time)
 
-    for p in lost
-        if p.time <= since then continue
+    // A packet sent at `time` was acknowledged.
+    note_acked(*self, time: u64) = insert_sorted(&self.acked, time)
 
-        if prev is Some(q)
-            if p.pn != q + 1 then start = None
+    // Whether the losses recorded span more than `duration` with no acknowledgement between.
+    spans(self, duration: u64) -> bool
+        var a: usize = 0
+        var start: Option[u64] = None
 
-        prev = Some(p.pn)
+        for t in self.lost.view()
+            // An acknowledged packet sent after the previous loss and before this one ends a run.
+            var cut = false
 
-        if !p.ack_eliciting then continue
+            while a < self.acked.len() && self.acked[a] < t
+                a += 1
+                cut = true
 
-        start match
-            Some(s) ->
-                if p.time - s > duration then return true
-            None -> start = Some(p.time)
-    end for
+            if cut then start = None
 
-    false
-end persistent_congestion
+            start match
+                Some(s) ->
+                    if t - s > duration then return true
+                None -> start = Some(t)
+        end for
+
+        false
+    end spans
+
+    // Forgets what no later loss can pair with, every packet still outstanding having been sent at
+    // `floor` or later: of the acknowledgements before `floor` only the last matters, and a loss
+    // before that one can start no run that reaches past it.
+    prune(*self, floor: u64)
+        var before: usize = 0
+
+        while before < self.acked.len() && self.acked[before] < floor
+            before += 1
+
+        if before == 0 then return
+
+        while before > 1
+            self.acked.remove(0)
+            before -= 1
+
+        val last = self.acked[0]
+
+        while self.lost.len() > 0 && self.lost[0] < last
+            self.lost.remove(0)
+    end prune
+
+    // Persistent congestion was declared: the runs start over.
+    clear(*self)
+        self.lost.clear()
+        self.acked.clear()
+end LossHistory
+
+loss_history() -> LossHistory = LossHistory(buf(), buf())
+
+// Puts `time` into `times`, which is in order, after any equal to it.
+private insert_sorted(times: *Buf[u64], time: u64)
+    var i = times.len()
+
+    while i > 0 && times[i - 1] > time
+        i -= 1
+
+    times.insert(i, time)
+end insert_sorted
 
 // A connection's loss-detection state beyond its spaces' (A.3).
 struct Recovery
@@ -156,11 +204,13 @@ struct Recovery
     bytes_in_flight: u64
     // When the first RTT sample was taken.
     first_sample: Option[u64]
+    // What persistent congestion is judged on.
+    history: LossHistory
 
 recovery(initial_rtt: u64) -> Recovery
     val none: Option[u64] = None
 
-    Recovery(rtt(initial_rtt), 0, None, [none, none, none], 0, None)
+    Recovery(rtt(initial_rtt), 0, None, [none, none, none], 0, None, loss_history())
 end recovery
 
 // When a probe timeout is due, and for which space.
@@ -199,6 +249,8 @@ impl Connection
         for p in acked.view()
             if p.pn == a.largest then newest = Some(p.time)
             if p.ack_eliciting then eliciting = true
+
+            self.recovery.history.note_acked(p.time)
 
         if eliciting && newest is Some(sent)
             self.recovery.rtt.update(if now > sent then now - sent else 0, self.ack_delay_of(i, a.delay), if self.confirmed then Some(self.peer_max_ack_delay()) else None)
@@ -252,6 +304,11 @@ impl Connection
                 self.recovery.bytes_in_flight -= min(self.recovery.bytes_in_flight, u64(p.size))
                 newest = Some(p.time)
 
+            // Packets sent before the first RTT sample do not count towards persistent
+            // congestion (§7.6.2).
+            if p.ack_eliciting && self.recovery.first_sample is Some(t)
+                if p.time > t then self.recovery.history.note_lost(p.time)
+
             for f in p.frames.view()
                 f match
                     CryptoData(offset, len) -> self.spaces[i].crypto_send.requeue(offset, len)
@@ -264,9 +321,23 @@ impl Connection
             None -> return
 
         val duration = self.recovery.rtt.persistent_duration(self.peer_max_ack_delay())
+        val persistent = self.recovery.history.spans(duration)
 
-        self.cc.on_congestion(self.clock, sent, persistent_congestion(lost, duration, self.recovery.first_sample))
+        if persistent then self.recovery.history.clear() else self.recovery.history.prune(self.oldest_outstanding())
+
+        self.cc.on_congestion(self.clock, sent, persistent)
     end on_lost
+
+    // When the earliest packet still awaiting an acknowledgement was sent, in any space; `clock`
+    // when none is.
+    private oldest_outstanding(self) -> u64
+        var oldest = self.clock
+
+        for i in 0..<3
+            if self.spaces[i].sent.len() > 0 then oldest = min(oldest, self.spaces[i].sent[0].time)
+
+        oldest
+    end oldest_outstanding
 
     // Whether space `i` has an ack-eliciting packet in flight.
     private eliciting_in_flight(self, i: usize) -> bool
@@ -284,9 +355,23 @@ impl Connection
     private peer_validated_address(self) -> bool =
         self.role == Side.Server || self.confirmed || self.spaces[1].largest_acked.is_some()
 
-    // A server that has not validated the client's address and may not send another full datagram
-    // (RFC 9000 §8.1).
-    private[quic] amplification_blocked(self) -> bool = !self.validated && 3 * self.received_bytes < self.sent_bytes + u64(MAX_DATAGRAM)
+    // What a server that has not validated the client's address may still send: three times what it
+    // has received, less what it has sent (RFC 9000 §8.1). `None` once validated, as a client's
+    // always is.
+    private[quic] amplification_budget(self) -> Option[u64]
+        if self.validated then return None
+
+        val allowed = 3 * self.received_bytes
+
+        Some(if allowed > self.sent_bytes then allowed - self.sent_bytes else 0)
+    end amplification_budget
+
+    // Whether the amplification limit leaves no room for another full datagram: what is
+    // ack-eliciting waits, and only a smaller ACK or CONNECTION_CLOSE may go.
+    private[quic] amplification_blocked(self) -> bool =
+        self.amplification_budget() match
+            Some(b) -> b < u64(MAX_DATAGRAM)
+            None -> false
 
     // A.8 `GetPtoTimeAndSpace`, at `now`.
     private[quic] pto_time_and_space(self, now: u64) -> Option[Pto]
@@ -338,10 +423,9 @@ impl Connection
             self.recovery.timer = None
             return
 
-        self.recovery.timer =
-            self.pto_time_and_space(self.clock) match
-                Some(p) -> Some(p.at)
-                None -> None
+        self.recovery.timer = self.pto_time_and_space(self.clock) match
+            Some(p) -> Some(p.at)
+            None -> None
     end set_timer
 
     // What happens at `now` when the connection's deadline passes: the loss-detection timer fires

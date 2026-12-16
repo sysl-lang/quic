@@ -1,7 +1,7 @@
 module sh.sysl.quic
 @tests
 
-import sh.sysl.openssl.{Client, Server, Suite, client, server}
+import sh.sysl.openssl.Suite
 import sysl.buf.{Buf, buf}
 
 // Whole handshakes between a client and a server connection over the simulator: Initial →
@@ -13,80 +13,11 @@ import sysl.buf.{Buf, buf}
 // byte carried, reassembled and accepted by the other end's TLS; the packet types each datagram
 // carried are read from the headers in the clear.
 
-private certificate() -> string = raw"""
-    -----BEGIN CERTIFICATE-----
-    MIIBlTCCATugAwIBAgIUNnjUBn4q7ivoXFJz0saQZ08Pg5swCgYIKoZIzj0EAwIw
-    FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MDgyOTE3NTA0NVoYDzIxMjYwODA1
-    MTc1MDQ1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
-    PQMBBwNCAARZbqWolNURbZ5e+9vJOe4TUurlpW+RHEs8akmv+IIIIA/rj97/iCuM
-    BhyvxVOtuyLYisY/u8tssfGB9Ae2cToOo2kwZzAdBgNVHQ4EFgQUVFT1Ath9z+UO
-    ZTtYvB+5kS4sWbowHwYDVR0jBBgwFoAUVFT1Ath9z+UOZTtYvB+5kS4sWbowDwYD
-    VR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwID
-    SAAwRQIgT5Z9B0gkwqI38hKMz4j6Qfz7soV1nIJDkQL2ybMM/v8CIQDL4P1sRuQe
-    l1AsfZSnSUHdcgf31iyWtYdG7TDjTT1SSQ==
-    -----END CERTIFICATE-----
-    """
-
-private key() -> string = raw"""
-    -----BEGIN PRIVATE KEY-----
-    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBb9GvwtNPeyKbu1H
-    iKg570Z07OItc1S5qkEx3mMK0HGhRANCAARZbqWolNURbZ5e+9vJOe4TUurlpW+R
-    HEs8akmv+IIIIA/rj97/iCuMBhyvxVOtuyLYisY/u8tssfGB9Ae2cToO
-    -----END PRIVATE KEY-----
-    """
-
 // One-way delay of the simulated link: 10 ms.
 private val DELAY: u64 = 10_000
 
 // Long enough for any handshake here to settle.
 private val UNTIL: u64 = 10_000_000
-
-private client_tls(protocol: string) -> &sync Client
-    val cl = client().unwrap()
-
-    cl.trust(certificate().bytes).unwrap()
-    cl.offer([protocol]).unwrap()
-    cl
-end client_tls
-
-private server_tls(suite: Option[Suite]) -> &sync Server
-    val sv = server(certificate().bytes, key().bytes).unwrap()
-
-    sv.offer(["hq-interop"]).unwrap()
-
-    if suite is Some(s) then sv.suites([s]).unwrap()
-
-    sv
-end server_tls
-
-private static_key() -> [32]u8 = [7; 32]
-
-private client_cfg(protocol: string) -> &sync Config = client_config(client_tls(protocol), transport()).unwrap()
-
-private server_cfg(suite: Option[Suite]) -> &sync Config
-    val k = static_key()
-
-    server_config(server_tls(suite), transport(), k[..]).unwrap()
-end server_cfg
-
-private client_dcid() -> ConnectionId = cid_of(0xd0, 8)
-private client_scid() -> ConnectionId = cid_of(0xc1, 8)
-private server_cid() -> ConnectionId = cid_of(0x5e, 8)
-
-private new_client(cfg: &sync Config) -> &Connection = client_connection(cfg, client_scid(), client_dcid(), "localhost").unwrap()
-
-// Every event a connection has, oldest first.
-private events_of(c: &Connection) -> Buf[Event]
-    var out: Buf[Event] = buf()
-
-    loop
-        c.poll() match
-            Some(e) -> out.push(e)
-            None -> break
-    end loop
-
-    out
-end events_of
 
 // A run of the simulator with a fresh client and a server pinned to `suite`.
 private handshake(suite: Option[Suite]) -> Sim
@@ -95,23 +26,6 @@ private handshake(suite: Option[Suite]) -> Sim
     s.run(UNTIL)
     s
 end handshake
-
-// The index in `s.log` of the server's first datagram. A ClientHello carrying a hybrid
-// post-quantum key share takes two datagrams, so it is not always the second.
-private first_from_server(log: []const Datagram) -> usize
-    for i in 0..<log.len
-        if !log[i].from_client then return i
-
-    assert(false, "the server never sent")
-    0
-end first_from_server
-
-private copy_of(b: []const u8) -> Buf[u8]
-    var out: Buf[u8] = buf()
-
-    out.extend(b)
-    out
-end copy_of
 
 // -- the handshake -------------------------------------------------------------------------------
 

@@ -1,5 +1,7 @@
 module sh.sysl.quic
 
+import sysl.math.{max, min}
+
 // Congestion control (RFC 9002 §7): how many bytes may be in flight, and how fast they leave.
 //
 // A `Controller` owns the congestion window and reacts to what recovery tells it: a packet sent,
@@ -104,17 +106,24 @@ struct Pacer
     // The most it holds: `PACER_BURST` datagrams.
     capacity: u64
 
-    // Adds what `cwnd` and `srtt` earned since the bucket was last filled. A time too short to earn
-    // a whole byte leaves `filled_at` alone, so short intervals add up rather than vanish.
+    // Adds the whole bytes `cwnd` and `srtt` earned since the bucket was last filled. `filled_at`
+    // moves on only by the time those bytes took, so what a fraction of a byte earned is kept for
+    // the next fill rather than lost.
     private fill(*self, now: u64, cwnd: u64, srtt: u64)
         if now <= self.filled_at then return
 
-        val earned = (now - self.filled_at) * cwnd * 5 / (4 * max(srtt, 1))
+        val rate = 5 * max(cwnd, 1)
+        val per = 4 * max(srtt, 1)
+        val earned = (now - self.filled_at) * rate / per
 
         if earned == 0 then return
 
-        self.tokens = min(self.capacity, self.tokens + earned)
-        self.filled_at = now
+        if self.tokens + earned >= self.capacity
+            self.tokens = self.capacity
+            self.filled_at = now
+        else
+            self.tokens += earned
+            self.filled_at += earned * per / rate
     end fill
 
     // When a packet of `size` bytes may leave: `None` for now, or the first time the bucket holds
@@ -124,10 +133,10 @@ struct Pacer
 
         if self.tokens >= size then return None
 
-        val need = size - self.tokens
         val rate = 5 * max(cwnd, 1)
+        val at = self.filled_at + ((size - self.tokens) * 4 * max(srtt, 1) + rate - 1) / rate
 
-        Some(now + (need * 4 * max(srtt, 1) + rate - 1) / rate)
+        Some(max(at, now + 1))
     end release
 
     // A packet of `size` bytes left.

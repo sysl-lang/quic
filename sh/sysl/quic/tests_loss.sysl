@@ -1,0 +1,273 @@
+module sh.sysl.quic
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Handshakes over a network that loses, reorders and delays: probe timeouts and their backoff,
+// every datagram of a handshake lost in turn, random loss in both directions, a Handshake packet
+// arriving before the ServerHello that makes its keys, and the server's anti-amplification limit.
+//
+// **The oracles are the other end and the simulator.** A handshake that completes and is confirmed
+// has had every CRYPTO byte carried, reassembled and accepted despite the losses; the simulator
+// asserts the 3× anti-amplification limit (RFC 9000 §8.1) on every datagram the server sends in
+// every run here.
+
+// One-way delay: 10 ms.
+private val DELAY: u64 = 10_000
+
+// Long enough for a handshake through heavy loss to settle, backoff included.
+private val UNTIL: u64 = 120_000_000
+
+private client_sim(up: Link, down: Link, seed: u64) -> Sim = lossy_sim(new_client(client_cfg("hq-interop")), server_cfg(None), DELAY, up, down, seed)
+
+private lossless() -> Sim
+    var s = client_sim(perfect_link(), perfect_link(), 1)
+
+    s.run(UNTIL)
+    s
+end lossless
+
+// Both ends connected and confirmed, with every handshake space gone.
+private assert_complete(s: Sim, what: string)
+    assert(s.server.is_some(), s"$what: the server was never reached")
+
+    val c = s.client
+    val v = s.srv()
+    val ce = events_of(c)
+    val se = events_of(v)
+
+    assert(c.is_established() && v.is_established(), s"$what: both ends are established")
+    assert(ce.len() == 2 && ce[0] == Event.Connected && ce[1] == Event.HandshakeConfirmed, s"$what: the client is connected, then confirmed")
+    assert(se.len() == 2 && se[0] == Event.Connected && se[1] == Event.HandshakeConfirmed, s"$what: the server is connected, then confirmed")
+
+    for conn in [c, v]
+        assert(conn.spaces[0].discarded && conn.spaces[1].discarded, s"$what: Initial and Handshake discarded")
+end assert_complete
+
+// -- probe timeouts --------------------------------------------------------------------------------
+
+@test
+an_unanswered_client_probes_at_doubling_timeouts()
+    var s = client_sim(Link(100, 0, 0, 0), perfect_link(), 1)
+
+    s.run(7_000_000)
+
+    // With no RTT sample the PTO is 333 + 4 × 166.5 = 999 ms, doubling each time: probes at
+    // 0.999 s, then 2 s later, then 4 s later (RFC 9002 §6.2.2, A.8).
+    var times: Buf[u64] = buf()
+
+    for d in s.log.view()
+        assert(d.from_client, "only the client sends")
+        assert(d.carries == CARRIES_INITIAL && d.bytes.len() >= MIN_INITIAL_DATAGRAM, "every probe is a padded Initial")
+
+        if times.len() == 0 || times[times.len() - 1] != d.at then times.push(d.at)
+
+    assert_eq(times.len(), 4)
+    assert(times.view() == [u64(0), 999_000, 2_997_000, 6_993_000][..], s"the client sent at ${times[1]}, ${times[2]}, ${times[3]}")
+    assert(s.server.is_none(), "nothing reached a server")
+
+@test
+a_probe_carries_the_whole_client_hello_again()
+    var s = client_sim(Link(100, 0, 0, 0), perfect_link(), 1)
+
+    s.run(1_000_000)
+
+    var first = 0
+    var probes = 0
+
+    for d in s.log.view()
+        if d.at == 0 then first += 1 else probes += 1
+
+    // Two probes, or the ClientHello's datagrams again if it takes more (RFC 9002 §6.2.4).
+    assert(probes >= 2 && probes >= first, s"$first datagrams, then $probes probes")
+    assert(s.client.lost_packets == 0, "a probe timeout declares nothing lost")
+
+// -- each datagram lost in turn --------------------------------------------------------------------
+
+@test
+the_handshake_completes_with_any_one_datagram_lost()
+    val n = lossless().log.len()
+
+    assert(n >= 4, "a handshake takes at least four datagrams")
+
+    for k in 0..<n
+        var s = client_sim(perfect_link(), perfect_link(), 1)
+
+        s.drop.push(k)
+        s.run(UNTIL)
+
+        assert(s.log[k].lost, s"datagram $k was lost")
+        assert_complete(s, s"datagram $k lost")
+    end for
+
+@test
+the_handshake_completes_with_any_two_consecutive_datagrams_lost()
+    val n = lossless().log.len()
+
+    for k in 0..<n - 1
+        var s = client_sim(perfect_link(), perfect_link(), 1)
+
+        s.drop.push(k)
+        s.drop.push(k + 1)
+        s.run(UNTIL)
+
+        assert_complete(s, s"datagrams $k and ${k + 1} lost")
+    end for
+
+// -- random loss -----------------------------------------------------------------------------------
+
+private through_loss(up: u64, down: u64, reorder: u64)
+    for seed in 1..<11
+        var s = client_sim(Link(up, reorder, 15_000, 2000), Link(down, reorder, 15_000, 2000), u64(seed))
+
+        s.run(UNTIL)
+        assert_complete(s, s"$up % up, $down % down, $reorder % reordered, seed $seed")
+    end for
+end through_loss
+
+@test
+the_handshake_completes_without_loss_over_jitter_and_reordering() = through_loss(0, 0, 20)
+
+@test
+the_handshake_completes_through_5_percent_loss() = through_loss(5, 5, 0)
+
+@test
+the_handshake_completes_through_10_percent_loss() = through_loss(10, 10, 10)
+
+@test
+the_handshake_completes_through_20_percent_loss() = through_loss(20, 20, 10)
+
+@test
+the_handshake_completes_through_30_percent_loss() = through_loss(30, 30, 20)
+
+@test
+the_handshake_completes_through_30_percent_loss_one_way()
+    through_loss(30, 0, 0)
+    through_loss(0, 30, 0)
+
+@test
+losses_are_detected_and_counted_under_random_loss()
+    var lost: u64 = 0
+
+    for seed in 1..<11
+        var s = client_sim(Link(20, 0, 0, 0), Link(20, 0, 0, 0), u64(seed))
+
+        s.run(UNTIL)
+        lost += s.client.lost_packets + s.srv().lost_packets
+    end for
+
+    assert(lost > 0, "some packet was declared lost by an acknowledgement")
+
+// -- packets before their keys (RFC 9001 §5.7) ----------------------------------------------------
+
+@test
+a_handshake_packet_ahead_of_the_server_hello_is_held_and_used()
+    val base = lossless()
+    val first = first_from_server(base.log.view())
+
+    // The server's first datagram carries the ServerHello; another of its first flight carries a
+    // Handshake packet. Held back 5 ms, the first arrives after the Handshake packet.
+    var flight = false
+
+    for i in first + 1..<base.log.len()
+        if !base.log[i].from_client && base.log[i].at == base.log[first].at && base.log[i].carries & CARRIES_HANDSHAKE != 0 then flight = true
+
+    assert(flight, "the server's first flight has a Handshake packet after the ServerHello's datagram")
+
+    var s = client_sim(perfect_link(), perfect_link(), 1)
+
+    s.hold.push(first)
+    s.hold_for = 5000
+    s.run(UNTIL)
+
+    assert_complete(s, "the ServerHello held back")
+    assert(s.client.early_opened >= 1, "a held packet was opened once its keys arrived")
+    assert_eq(s.client.dropped, 0)
+
+    // Nothing was sent again: the held packet was used, not lost and probed for.
+    assert_eq(s.log.len(), base.log.len())
+
+@test
+held_packets_whose_space_was_discarded_are_dropped()
+    // Held past the whole handshake, the ServerHello's datagram arrives after Initial keys are gone.
+    val base = lossless()
+    var s = client_sim(perfect_link(), perfect_link(), 1)
+
+    s.hold.push(first_from_server(base.log.view()))
+    s.hold_for = 30_000_000
+    s.run(UNTIL)
+
+    assert_complete(s, "the ServerHello held for 30 s")
+    assert(s.client.dropped >= 1, "the late Initial is dropped")
+
+// -- anti-amplification (RFC 9000 §8.1) -----------------------------------------------------------
+
+// A server that has read the client's first flight but sent nothing, its budget set to `budget`.
+private server_with_budget(budget: u64) -> Sim
+    var s = client_sim(perfect_link(), perfect_link(), 1)
+
+    s.flush()
+
+    while s.flights.len() > 0
+        val f = s.flights.remove(0)
+
+        s.deliver(f.to_server, f.bytes)
+
+    val v = s.srv()
+
+    assert(!v.validated, "the client's address is not validated")
+    v.sent_bytes = 3 * v.received_bytes - budget
+    s
+end server_with_budget
+
+@test
+a_server_short_of_a_full_datagram_still_acknowledges()
+    val s = server_with_budget(500)
+    val v = s.srv()
+    var out = [u8(0); 1500]
+
+    assert(v.spaces[0].crypto_send.has_unsent(), "the ServerHello waits")
+
+    val n = v.transmit(0, out[..]).unwrap()
+
+    assert(n <= 500, s"a datagram of $n bytes within a budget of 500")
+    assert_eq(carried(out[..<n], 8), CARRIES_INITIAL)
+    assert(v.spaces[0].crypto_send.has_unsent(), "the ServerHello still waits")
+
+    // The ACK is not ack-eliciting and not padded, so it is not in flight.
+    for p in v.spaces[0].sent.view()
+        assert(!p.ack_eliciting && !p.in_flight, "only an ACK went")
+
+    assert(v.transmit(0, out[..]).is_none(), "and nothing else goes")
+
+@test
+a_server_short_of_a_full_datagram_still_closes()
+    val s = server_with_budget(500)
+    val v = s.srv()
+    var out = [u8(0); 1500]
+
+    v.close_with(TransportError.ProtocolViolation)
+
+    val n = v.transmit(0, out[..]).unwrap()
+
+    assert(n <= 500, s"a close of $n bytes within a budget of 500")
+    assert(v.phase == Phase.Closed, "the close went")
+
+@test
+a_server_with_too_little_budget_for_any_packet_sends_nothing()
+    val s = server_with_budget(50)
+    var out = [u8(0); 1500]
+
+    assert(s.srv().transmit(0, out[..]).is_none(), "50 bytes hold no packet")
+
+@test
+a_server_with_a_full_datagram_of_budget_sends_its_flight()
+    val s = server_with_budget(1200)
+    val v = s.srv()
+    var out = [u8(0); 1500]
+
+    val n = v.transmit(0, out[..]).unwrap()
+
+    assert_eq(n, MAX_DATAGRAM)
+    assert(v.amplification_blocked(), "and is then blocked")
+    assert(v.recovery.timer.is_none(), "with no probe timer armed (RFC 9002 §6.2.2.1)")

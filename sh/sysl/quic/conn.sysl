@@ -266,10 +266,12 @@ struct Connection
 
         var soonest = self.recovery.timer
 
-        // A server at its amplification limit sends nothing until more arrives.
-        if self.amplification_blocked() then return soonest
-
-        if self.pace_until is Some(t) then soonest = Some(sooner(soonest, t))
+        // A server at its amplification limit sends no new data until more arrives, and nothing at
+        // all once even an ACK would not fit.
+        if self.amplification_blocked()
+            if self.amplification_budget().unwrap() < u64(MIN_PACKET_ROOM) then return soonest
+        elif self.pace_until is Some(t)
+            soonest = Some(sooner(soonest, t))
 
         for i in 0..<3
             if !self.spaces[i].can_send() || !self.spaces[i].ack_pending then continue
@@ -340,19 +342,25 @@ struct Connection
                 continue
 
             var held = self.early.remove(i)
-            val packet = held.bytes.view_mut()
-            var walk = packets(packet, usize(self.local_cid.len))
 
             self.early_opened += 1
 
-            walk.next() match
-                Some(Ok(h)) ->
-                    if !self.receive_one(now, packet, h) then return
-                _ -> self.dropped += 1
+            if !self.receive_held(now, held.bytes.view_mut()) then return
 
             i = 0
         end while
     end open_early
+
+    // Takes in a packet held for its keys; `false` as `receive_one` answers it.
+    private receive_held(*self, now: u64, packet: []u8) -> bool
+        var walk = packets(packet, usize(self.local_cid.len))
+
+        walk.next() match
+            Some(Ok(h)) -> self.receive_one(now, packet, h)
+            _ ->
+                self.dropped += 1
+                true
+    end receive_held
 
     // Whether a packet of space `id` can be opened now. A server opens no 1-RTT packet before its
     // handshake completes (RFC 9001 §5.7).
@@ -525,21 +533,26 @@ struct Connection
     //
     // New ack-eliciting data waits for room in the congestion window and for the pacer; ACKs,
     // probes and CONNECTION_CLOSE do not. A server whose client's address is not yet validated
-    // sends nothing that would take it past three times what it has received.
+    // sends nothing that would take it past three times what it has received: with less than a
+    // full datagram of that budget left, it sends only ACKs and CONNECTION_CLOSE, in a datagram
+    // that fits.
     private[quic] transmit(*self, now: u64, out: []u8) -> Option[usize]
         self.clock = now
         self.pace_until = None
 
         if out.len < MAX_DATAGRAM then return None
         if self.phase != Phase.Open && self.phase != Phase.Closing then return None
-        if self.amplification_blocked() then return None
 
-        val cap = MAX_DATAGRAM
+        val limited = self.amplification_blocked()
+        val cap = if limited then usize(self.amplification_budget().unwrap()) else MAX_DATAGRAM
+
+        if cap < MIN_PACKET_ROOM then return None
+
         var wants = [false, false, false]
         var any = false
 
         for i in 0..<3
-            wants[i] = self.wants_to_send(i, now)
+            wants[i] = self.wants_to_send(i, now, limited)
             any = any || wants[i]
 
         if !any then return None
@@ -557,7 +570,7 @@ struct Connection
             for j in i + 1..<3
                 later = later || wants[j]
 
-            if self.put_packet(&e, i, now, &pad, later) && i == 1 then sent_handshake = true
+            if self.put_packet(&e, i, now, &pad, later, limited) && i == 1 then sent_handshake = true
         end for
 
         if e.pos == 0 then return None
@@ -566,17 +579,22 @@ struct Connection
 
         self.sent_bytes += u64(e.pos)
 
+        // The timer was set as each packet went; reaching the amplification limit disarms it.
+        if !self.validated then self.set_timer()
+
         // A client discards its Initial keys once it has sent a Handshake packet.
         if self.role == Side.Client && sent_handshake then self.drop_space(0)
 
         Some(e.pos)
     end transmit
 
-    // Whether space `i` has a packet to send at `now`.
-    private wants_to_send(*self, i: usize, now: u64) -> bool
+    // Whether space `i` has a packet to send at `now`; when `limited` by the amplification budget,
+    // only an ACK or CONNECTION_CLOSE counts.
+    private wants_to_send(*self, i: usize, now: u64, limited: bool) -> bool
         if !self.spaces[i].can_send() then return false
-        if self.phase == Phase.Closing then return true
-        if self.spaces[i].ack_due(now) || self.probes[i] > 0 then return true
+        if self.phase == Phase.Closing || self.spaces[i].ack_due(now) then return true
+        if limited then return false
+        if self.probes[i] > 0 then return true
 
         self.has_data(i) && self.may_send_data(now)
     end wants_to_send
@@ -587,8 +605,8 @@ struct Connection
     // Writes, seals and records one packet of space `i`. `pad` says the datagram must reach 1200
     // bytes, and becomes so when this packet makes it so; `later` that another space wants to send
     // after this one, which then carries the padding if there is room for it. `false`, and nothing
-    // written, when nothing fitted.
-    private put_packet(*self, e: *Encoder, i: usize, now: u64, pad: *bool, later: bool) -> bool
+    // written, when nothing fitted. `limited` leaves out everything ack-eliciting.
+    private put_packet(*self, e: *Encoder, i: usize, now: u64, pad: *bool, later: bool, limited: bool) -> bool
         val start = e.pos
         val cap = e.out.len
 
@@ -609,7 +627,7 @@ struct Connection
 
         var frames: Buf[Sent] = buf()
         var eliciting = false
-        val probing = self.probes[i] > 0
+        val probing = !limited && self.probes[i] > 0
 
         if self.phase == Phase.Closing
             Frame.ConnectionClose(self.close_code, self.close_frame_type, none).put(e)
@@ -618,7 +636,7 @@ struct Connection
 
             // New data goes when the window and the pacer allow, or as a probe, which neither
             // holds back (RFC 9002 §7.5).
-            if probing || (self.has_data(i) && self.may_send_data(now))
+            if probing || (!limited && self.has_data(i) && self.may_send_data(now))
                 if i == 2 && self.handshake_done_pending && Frame.HandshakeDone.put(e)
                     frames.push(Sent.HandshakeDone)
                     self.handshake_done_pending = false

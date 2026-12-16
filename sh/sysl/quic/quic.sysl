@@ -2,7 +2,8 @@ module sh.sysl.quic
 
 // The public face of the package: what an endpoint is configured with.
 
-// The congestion controller a connection runs.
+// The congestion controller a connection runs. `Cubic` (RFC 9438) is not implemented: a connection
+// configured with it runs `NewReno` (RFC 9002 Appendix B).
 enum Congestion
     NewReno
     Cubic

@@ -1,0 +1,399 @@
+module sh.sysl.quic
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Loss detection, the RTT estimate, NewReno and the pacer, function by function against RFC 9002.
+//
+// **The oracles are the RFC's formulas worked by hand** (§5.3 for the estimate, §6.1 for the loss
+// thresholds, §6.2.1 for the probe timeout, §7.6 for persistent congestion, Appendix B for NewReno,
+// §7.7 for the pacing rate), each value chosen so that a wrong constant, a wrong comparison or a
+// missing clamp gives a different number.
+
+// -- the RTT estimate (§5.3) ---------------------------------------------------------------------
+
+@test
+before_a_sample_the_estimate_is_the_initial_rtt()
+    val r = rtt(333_000)
+
+    // §6.2.2: smoothed_rtt = kInitialRtt, rttvar = kInitialRtt / 2.
+    assert_eq(r.smoothed, 333_000)
+    assert_eq(r.rttvar, 166_500)
+    assert(!r.sampled, "no sample yet")
+
+    // The first probe timeout of a new connection: 333 + 4 × 166.5 = 999 ms.
+    assert_eq(r.pto_base(), 999_000)
+
+@test
+the_first_sample_sets_min_smoothed_and_half_the_variation()
+    var r = rtt(333_000)
+
+    // The peer's ack delay is ignored on the first sample.
+    r.update(50_000, 10_000, Some(25_000))
+
+    assert_eq(r.latest, 50_000)
+    assert_eq(r.min, 50_000)
+    assert_eq(r.smoothed, 50_000)
+    assert_eq(r.rttvar, 25_000)
+
+@test
+a_later_sample_takes_off_the_ack_delay_and_averages_in()
+    var r = rtt(333_000)
+
+    r.update(50_000, 0, None)
+    r.update(80_000, 10_000, Some(25_000))
+
+    // adjusted = 80 − 10 = 70 ms; rttvar = 3/4 × 25 + 1/4 × |50 − 70| = 23.75 ms;
+    // smoothed = 7/8 × 50 + 1/8 × 70 = 52.5 ms.
+    assert_eq(r.min, 50_000)
+    assert_eq(r.rttvar, 23_750)
+    assert_eq(r.smoothed, 52_500)
+
+@test
+the_ack_delay_is_capped_at_max_ack_delay_once_confirmed()
+    var r = rtt(333_000)
+
+    r.update(50_000, 0, None)
+    r.update(80_000, 40_000, Some(25_000))
+
+    // adjusted = 80 − min(40, 25) = 55 ms; smoothed = (7 × 50 + 55) / 8 = 50.625 ms.
+    assert_eq(r.smoothed, 50_625)
+
+@test
+before_confirmation_the_whole_ack_delay_comes_off()
+    var r = rtt(333_000)
+
+    r.update(50_000, 0, None)
+    r.update(100_000, 40_000, None)
+
+    // adjusted = 100 − 40 = 60 ms; smoothed = (7 × 50 + 60) / 8 = 51.25 ms.
+    assert_eq(r.smoothed, 51_250)
+
+@test
+the_ack_delay_never_takes_a_sample_below_min_rtt()
+    var r = rtt(333_000)
+
+    r.update(50_000, 0, None)
+    r.update(55_000, 10_000, Some(25_000))
+
+    // 55 − 10 would be under min_rtt (50), so the sample is used whole: smoothed = (350 + 55) / 8.
+    assert_eq(r.smoothed, 50_625)
+    // rttvar = (3 × 25 + 5) / 4 = 20 ms.
+    assert_eq(r.rttvar, 20_000)
+
+@test
+a_smaller_sample_lowers_min_rtt_and_is_not_adjusted_below_it()
+    var r = rtt(333_000)
+
+    r.update(50_000, 0, None)
+    r.update(30_000, 5_000, Some(25_000))
+
+    assert_eq(r.min, 30_000)
+    // min is updated first, so 30 − 5 would be under it: the sample stays 30 ms.
+    assert_eq(r.smoothed, (7 * 50_000 + 30_000) / 8)
+
+@test
+the_probe_timeout_has_a_floor_of_the_granularity()
+    var r = rtt(333_000)
+
+    r.update(10_000, 0, None)
+    // smoothed 10 ms, rttvar 5 ms: 10 + 4 × 5 = 30 ms.
+    assert_eq(r.pto_base(), 30_000)
+
+    r.smoothed = 10_000
+    r.rttvar = 100
+    // 4 × rttvar = 0.4 ms is under kGranularity (1 ms).
+    assert_eq(r.pto_base(), 11_000)
+
+@test
+the_probe_timeout_doubles_with_each_backoff_and_stops_doubling()
+    assert_eq(pto_backoff(999_000, 0), 999_000)
+    assert_eq(pto_backoff(999_000, 1), 1_998_000)
+    assert_eq(pto_backoff(999_000, 2), 3_996_000)
+    assert_eq(pto_backoff(1, 24), 1 << 24)
+    assert_eq(pto_backoff(1, 200), 1 << 24)
+
+@test
+the_loss_delay_is_nine_eighths_of_the_larger_rtt_with_a_floor()
+    var r = rtt(333_000)
+
+    r.update(80_000, 0, None)
+    // max(latest, smoothed) = 80 ms: 9/8 × 80 = 90 ms.
+    assert_eq(r.loss_delay(), 90_000)
+
+    r.latest = 40_000
+    r.smoothed = 64_000
+    // smoothed is the larger now: 9/8 × 64 = 72 ms.
+    assert_eq(r.loss_delay(), 72_000)
+
+    r.latest = 500
+    r.smoothed = 500
+    assert_eq(r.loss_delay(), GRANULARITY)
+
+@test
+the_persistent_congestion_duration_is_three_probe_timeouts()
+    var r = rtt(333_000)
+
+    r.update(100_000, 0, None)
+    // (smoothed + max(4 × rttvar, 1 ms) + max_ack_delay) × 3 = (100 + 200 + 25) × 3 = 975 ms.
+    assert_eq(r.persistent_duration(25_000), 975_000)
+
+// -- detecting loss (§6.1) -----------------------------------------------------------------------
+
+private sent_at(pn: u62, time: u64) -> SentPacket = SentPacket(pn, time, 1200, true, true, buf())
+
+// A space with packets `pns` sent at 1 ms apart, from `pns[0]` at 1 ms, and `largest` acknowledged.
+private space_with(pns: []const u62, largest: u62) -> PacketSpace
+    var sp = packet_space(SpaceId.Initial)
+
+    for pn in pns
+        sp.sent.push(sent_at(pn, 1000 * u64(pn) + 1000))
+
+    sp.largest_acked = Some(largest)
+    sp
+end space_with
+
+private pns_of(b: []const SentPacket) -> Buf[u62]
+    var out: Buf[u62] = buf()
+
+    for p in b
+        out.push(p.pn)
+
+    out
+end pns_of
+
+@test
+a_packet_three_below_the_largest_acknowledged_is_lost()
+    var sp = space_with([u62(0), 1, 2, 3, 4][..], 5)
+    var lost: Buf[SentPacket] = buf()
+    val r = rtt(333_000)
+
+    detect_lost(&sp, r, 10_000, &lost)
+
+    // 5 ≥ pn + 3 for pn 0, 1, 2; pn 3 and 4 wait for time.
+    assert(pns_of(lost.view()).view() == [u62(0), 1, 2][..], "packets 0 to 2 are lost by the packet threshold")
+    assert(pns_of(sp.sent.view()).view() == [u62(3), 4][..], "packets 3 and 4 stay outstanding")
+
+    // The earliest outstanding below the largest (pn 3, sent at 4 ms) is lost at 4 ms + 9/8 × 333 ms.
+    assert(sp.loss_time == Some(4000 + 374_625), "the loss timer is set for pn 3")
+
+@test
+a_packet_sent_a_loss_delay_before_now_is_lost()
+    var sp = space_with([u62(0), 1][..], 2)
+    var lost: Buf[SentPacket] = buf()
+    var r = rtt(333_000)
+
+    r.update(80_000, 0, None)
+
+    // loss delay 90 ms: pn 0 (sent at 1 ms) is lost at 91 ms exactly; pn 1 (2 ms) is not.
+    detect_lost(&sp, r, 91_000, &lost)
+
+    assert(pns_of(lost.view()).view() == [u62(0)][..], "pn 0 is lost by time")
+    assert(sp.loss_time == Some(92_000), "pn 1 will be lost at 92 ms")
+
+@test
+a_packet_just_inside_the_loss_delay_is_not_lost()
+    var sp = space_with([u62(0), 1][..], 2)
+    var lost: Buf[SentPacket] = buf()
+    var r = rtt(333_000)
+
+    r.update(80_000, 0, None)
+    detect_lost(&sp, r, 90_999, &lost)
+
+    assert_eq(lost.len(), 0)
+    assert(sp.loss_time == Some(91_000), "pn 0 will be lost at 91 ms")
+
+@test
+packets_above_the_largest_acknowledged_are_never_lost()
+    var sp = space_with([u62(0), 7, 8][..], 3)
+    var lost: Buf[SentPacket] = buf()
+    val r = rtt(1000)
+
+    // Long after everything was sent: only pn 0 is at or below the largest acknowledged.
+    detect_lost(&sp, r, 10_000_000, &lost)
+
+    assert(pns_of(lost.view()).view() == [u62(0)][..], "only pn 0 is lost")
+    assert(sp.loss_time.is_none(), "nothing below the largest is outstanding")
+
+@test
+with_nothing_acknowledged_nothing_is_lost()
+    var sp = space_with([u62(0), 1, 2, 3, 4][..], 0)
+    var lost: Buf[SentPacket] = buf()
+
+    sp.largest_acked = None
+    sp.loss_time = Some(5)
+    detect_lost(&sp, rtt(1000), 10_000_000, &lost)
+
+    assert_eq(lost.len(), 0)
+    assert(sp.loss_time.is_none(), "the loss timer is cleared")
+
+// -- persistent congestion (§7.6.2) ---------------------------------------------------------------
+
+private history_of(lost: []const u64, acked: []const u64) -> LossHistory
+    var h = loss_history()
+
+    for t in lost
+        h.note_lost(t)
+
+    for t in acked
+        h.note_acked(t)
+
+    h
+end history_of
+
+@test
+two_losses_more_than_the_duration_apart_are_persistent_congestion()
+    assert(history_of([u64(1000), 500_000, 976_001][..], [u64(0)][..]).spans(975_000), "976.001 − 1 ms > 975 ms")
+
+@test
+two_losses_exactly_the_duration_apart_are_not()
+    assert(!history_of([u64(1000), 976_000][..], [][..]).spans(975_000), "the span must exceed the duration")
+
+@test
+an_acknowledgement_between_the_losses_breaks_the_run()
+    val h = history_of([u64(1000), 976_001][..], [u64(400_000)][..])
+
+    assert(!h.spans(975_000), "a packet sent between them was acknowledged")
+
+@test
+a_run_after_the_acknowledgement_still_counts()
+    val h = history_of([u64(1000), 2000, 978_001][..], [u64(1500)][..])
+
+    // The ack at 1.5 ms cuts 1 ms from the run; 2 ms to 978.001 ms still spans 976.001 ms.
+    assert(h.spans(975_000), "the run from 2 ms is long enough")
+
+@test
+losses_from_different_spaces_make_one_run()
+    // An Initial lost at 1 ms and a Handshake packet lost at 980 ms: the history keeps no space, so
+    // they are one run (§7.6.2 compares send times across spaces), recorded in either order.
+    var h = loss_history()
+
+    h.note_lost(980_000)
+    h.note_lost(1000)
+
+    assert(h.spans(975_000), "losses in two spaces are judged together")
+
+@test
+pruning_keeps_only_what_a_later_loss_can_pair_with()
+    var h = history_of([u64(3), 7, 12][..], [u64(5), 10, 20][..])
+
+    h.prune(15)
+
+    assert(h.acked.view() == [u64(10), 20][..], "the last acknowledgement before the floor and those after it stay")
+    assert(h.lost.view() == [u64(12)][..], "losses before that acknowledgement go")
+
+    // A later loss pairs with the one kept, but not across the acknowledgement at 20.
+    h.note_lost(19)
+    assert(h.spans(6), "12 to 19 spans 7")
+    assert(!h.spans(7), "and not more than 7")
+
+@test
+pruning_with_no_acknowledgement_before_the_floor_keeps_everything()
+    var h = history_of([u64(3), 7][..], [u64(20)][..])
+
+    h.prune(15)
+
+    assert(h.lost.view() == [u64(3), 7][..], "both losses stay")
+    assert(h.acked.view() == [u64(20)][..], "the acknowledgement stays")
+
+// -- NewReno (Appendix B) ------------------------------------------------------------------------
+
+@test
+the_initial_window_is_ten_datagrams_capped_at_14720_bytes()
+    assert_eq(new_reno(1200).window(), 12_000)
+    assert_eq(new_reno(1500).window(), 14_720)
+    assert_eq(new_reno(100).window(), 1000)
+    assert_eq(new_reno(8000).window(), 16_000)
+
+@test
+slow_start_grows_by_every_byte_acknowledged()
+    val cc = new_reno(1200)
+
+    cc.on_acked(10, 5, 1200, rtt(1000))
+    assert_eq(cc.window(), 13_200)
+
+@test
+a_loss_halves_the_window_once_per_recovery_period()
+    val cc = new_reno(1200)
+
+    cc.on_congestion(100, 50, false)
+    assert_eq(cc.window(), 6000)
+    assert(cc.ssthresh == Some(6000), "ssthresh is the halved window")
+
+    // A loss of a packet sent before the period began does not halve it again.
+    cc.on_congestion(200, 100, false)
+    assert_eq(cc.window(), 6000)
+
+    // Nor does an acknowledgement of one sent before it grow the window.
+    cc.on_acked(200, 80, 1200, rtt(1000))
+    assert_eq(cc.window(), 6000)
+
+    // A packet sent after it ends the period: congestion avoidance adds 1200 × 1200 / 6000.
+    cc.on_acked(300, 150, 1200, rtt(1000))
+    assert_eq(cc.window(), 6240)
+
+    // A loss of a packet sent after it starts a new period.
+    cc.on_congestion(400, 300, false)
+    assert_eq(cc.window(), 3120)
+
+@test
+the_window_never_falls_below_two_datagrams()
+    val cc = new_reno(1200)
+
+    cc.cwnd = 3000
+    cc.on_congestion(100, 50, false)
+    assert_eq(cc.window(), 2400)
+
+@test
+persistent_congestion_collapses_the_window_and_ends_the_period()
+    val cc = new_reno(1200)
+
+    cc.on_congestion(100, 50, true)
+    assert_eq(cc.window(), 2400)
+    assert(cc.recovery_start.is_none(), "no recovery period after a collapse")
+
+    // Back in slow start below ssthresh (6000): every byte counts again.
+    cc.on_acked(200, 60, 1200, rtt(1000))
+    assert_eq(cc.window(), 3600)
+
+@test
+a_ce_mark_is_a_congestion_event()
+    val cc = new_reno(1200)
+
+    cc.on_ecn_ce(100, 50)
+    assert_eq(cc.window(), 6000)
+    assert(cc.in_recovery(100) && !cc.in_recovery(101), "the period covers what was sent until it began")
+
+// -- the pacer (§7.7) ----------------------------------------------------------------------------
+
+@test
+the_pacer_lets_a_burst_of_ten_datagrams_out_at_once()
+    var p = pacer(1200)
+
+    for _ in 0..<10
+        assert(p.release(0, 1200, 12_000, 100_000).is_none(), "within the burst")
+        p.on_sent(1200)
+
+    // The bucket is empty: at 1.25 × 12000 B / 100 ms = 0.15 B/µs, 1200 bytes take 8 ms.
+    assert(p.release(0, 1200, 12_000, 100_000) == Some(8000), "the eleventh waits 8 ms")
+    assert(p.release(7999, 1200, 12_000, 100_000) == Some(8000), "still 8 ms when asked again")
+    assert(p.release(8000, 1200, 12_000, 100_000).is_none(), "and goes at 8 ms")
+
+@test
+the_pacer_never_holds_more_than_its_burst()
+    var p = pacer(1200)
+
+    p.on_sent(12_000)
+    assert(p.release(10_000_000, 1200, 12_000, 100_000).is_none(), "refilled")
+    assert_eq(p.tokens, 12_000)
+
+@test
+short_intervals_add_up_in_the_pacer()
+    var p = pacer(1200)
+
+    p.on_sent(12_000)
+
+    // One microsecond earns 0.15 of a byte: nothing is credited, and the time is not lost.
+    assert(p.release(1, 1200, 12_000, 100_000) == Some(8000), "a microsecond earns nothing")
+    assert_eq(p.filled_at, 0)
+    assert(p.release(8000, 1200, 12_000, 100_000).is_none(), "the whole 8 ms is credited")

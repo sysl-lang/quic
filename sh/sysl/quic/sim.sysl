@@ -1,0 +1,179 @@
+module sh.sysl.quic
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// A network in memory joining a client connection to a server connection: every datagram is
+// delivered, intact and in order, a fixed delay after it was sent, and the clock is the simulator's
+// own. It is deterministic: the same connections and delay give the same run, datagram for
+// datagram.
+//
+// The loop sends everything each end has, then moves the clock to the earliest of the next delivery
+// and the ends' deadlines, delivers what has arrived, and repeats until nothing is in flight or
+// pending.
+//
+// **Every datagram is recorded** (`Datagram`), with a copy of its bytes as sent and the packet types it
+// coalesced, so a test can check what each end put on the wire, and replay it.
+//
+// Loss, reordering, duplication and the rest of the design's link model come with recovery; the
+// `Flight` queue is where a link would drop or delay a datagram.
+
+// The packet types a datagram carried, one bit each.
+val CARRIES_INITIAL: u8 = 1
+val CARRIES_HANDSHAKE: u8 = 2
+val CARRIES_ONE_RTT: u8 = 4
+
+// One datagram as it was sent.
+struct Datagram
+    from_client: bool
+    at: u64
+    bytes: Buf[u8]
+    carries: u8
+
+// A datagram on its way.
+struct Flight
+    to_server: bool
+    arrives: u64
+    bytes: Buf[u8]
+
+struct Sim
+    server_config: &sync Config
+    client: &Connection
+    // Made when the client's first datagram arrives, as an endpoint would.
+    server: Option[&Connection]
+    // The ID the server issues, and the transport parameters it announces when not its own.
+    server_cid: ConnectionId
+    server_params: Option[Buf[u8]]
+
+    now: u64
+    // One-way delay, in microseconds.
+    delay: u64
+    flights: Buf[Flight]
+    log: Buf[Datagram]
+
+    // The server connection, once made.
+    srv(self) -> &Connection = self.server.unwrap()
+
+    // Runs until nothing is in flight and neither end has anything pending, or the clock passes
+    // `until`.
+    run(*self, until: u64)
+        for _ in 0..<10_000
+            self.flush()
+
+            var next: Option[u64] = None
+
+            if self.flights.len() > 0 then next = Some(self.flights[0].arrives)
+
+            next = earliest(next, self.client.deadline())
+
+            if self.server is Some(s) then next = earliest(next, s.deadline())
+
+            val at = next match
+                Some(t) -> t
+                None -> return
+
+            if at > until then return
+            if at > self.now then self.now = at
+
+            while self.flights.len() > 0 && self.flights[0].arrives <= self.now
+                val f = self.flights.remove(0)
+
+                self.deliver(f.to_server, f.bytes)
+        end for
+
+        assert(false, "the simulation never settled")
+    end run
+
+    // Hands `bytes` to one end now, making the server for the client's first datagram.
+    deliver(*self, to_server: bool, bytes: Buf[u8])
+        var b = bytes
+
+        if !to_server
+            self.client.receive(self.now, b.view_mut())
+            return
+
+        if self.server.is_none()
+            var r = reader(b.view())
+            val h = parse_header(&r, 0).unwrap()
+            val odcid = connection_id(h.dcid).unwrap()
+            val peer = connection_id(h.scid).unwrap()
+
+            val made =
+                self.server_params match
+                    Some(p) -> server_with_params(self.server_config, self.server_cid, odcid, peer, p.view())
+                    None -> server_connection(self.server_config, self.server_cid, odcid, peer)
+
+            self.server = Some(made.unwrap())
+
+        self.srv().receive(self.now, b.view_mut())
+    end deliver
+
+    // Takes every datagram both ends have to send now.
+    flush(*self)
+        loop
+            var progress = false
+
+            if self.send_from(true) then progress = true
+            if self.server.is_some() && self.send_from(false) then progress = true
+
+            if !progress then break
+        end loop
+    end flush
+
+    private send_from(*self, client: bool) -> bool
+        var out = [u8(0); 1500]
+        val c = if client then self.client else self.srv()
+
+        val n = c.transmit(self.now, out[..]) match
+            Some(n) -> n
+            None -> return false
+
+        var bytes: Buf[u8] = buf()
+
+        bytes.extend(out[..<n])
+
+        self.log.push(Datagram(client, self.now, bytes, carried(out[..<n], if client then usize(self.server_cid.len) else usize(self.client.local_cid.len))))
+        self.flights.push(Flight(client, self.now + self.delay, bytes))
+        true
+    end send_from
+end Sim
+
+private earliest(a: Option[u64], b: Option[u64]) -> Option[u64] =
+    a match
+        Some(x) ->
+            b match
+                Some(y) -> Some(if x < y then x else y)
+                None -> a
+        None -> b
+
+// The packet types a datagram coalesces, read from the headers in the clear.
+carried(datagram: []const u8, short_cid_len: usize) -> u8
+    var bits = u8(0)
+    var walk = packets(datagram, short_cid_len)
+
+    loop
+        walk.next() match
+            Some(Ok(h)) ->
+                if h.kind == Initial then bits |= CARRIES_INITIAL
+                if h.kind == Handshake then bits |= CARRIES_HANDSHAKE
+                if h.kind == OneRtt then bits |= CARRIES_ONE_RTT
+            _ -> break
+    end loop
+
+    bits
+end carried
+
+// A connection ID of `n` bytes, each `fill`.
+cid_of(fill: u8, n: usize) -> ConnectionId
+    var b: Buf[u8] = buf()
+
+    for _ in 0..<n
+        b.push(fill)
+
+    connection_id(b.view()).unwrap()
+end cid_of
+
+// A simulator with `client` connected to nothing yet, its server made from `server_config` on the
+// first datagram, and a one-way delay of `delay` microseconds.
+sim(client: &Connection, server_config: &sync Config, delay: u64) -> Sim =
+    Sim(server_config, client, None, cid_of(0x5e, 8), None, 0, delay, buf(), buf())

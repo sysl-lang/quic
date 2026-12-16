@@ -1,0 +1,256 @@
+module sh.sysl.quic
+
+// The adapter between the TLS handshake (`sh.sysl.openssl.QuicTls`) and the packet-number spaces
+// (RFC 9001 §4): CRYPTO frames carry each encryption level's handshake bytes as a stream of their
+// own, reassembled in order before TLS sees them; what TLS writes at a level is queued on that
+// level's stream for packets to carry; each secret TLS yields becomes the `PacketKeys` of its level
+// and direction.
+
+import sh.sysl.openssl.{Level, TlsEvent, Step, Error, wipe}
+import sysl.buf.{Buf, buf}
+
+// How far past the next byte TLS is waiting for a peer may send CRYPTO data before the connection
+// closes with CRYPTO_BUFFER_EXCEEDED (RFC 9000 §7.5 asks for at least 4096 bytes). A certificate
+// chain is the largest message, and this holds a long one.
+val CRYPTO_BUFFER_LIMIT: usize = 65536
+
+// How many separate runs of unsent bytes a CRYPTO stream tracks; losses that fragment it further
+// than this are beyond any handshake's size.
+private val CRYPTO_RANGES: usize = 256
+
+// The TLS level of a packet-number space.
+level_of(id: SpaceId) -> Level =
+    id match
+        Initial -> Level.Initial
+        Handshake -> Level.Handshake
+        Data -> Level.Application
+
+// The space a TLS level's CRYPTO bytes and keys belong to. `None` for 0-RTT, whose keys protect
+// packets of the application space but which carries no CRYPTO data of its own.
+space_of_level(level: Level) -> Option[SpaceId] =
+    level match
+        Initial -> Some(SpaceId.Initial)
+        Handshake -> Some(SpaceId.Handshake)
+        Application -> Some(SpaceId.Data)
+        Early -> None
+
+// The sending half of one level's CRYPTO stream. **Every byte stays until the space is discarded**:
+// a handshake's bytes are a few kilobytes, and keeping them lets a lost range be sent again from
+// its offset.
+struct CryptoSend
+    data: Buf[u8]
+    // The byte offsets still to be sent, first or again.
+    unsent: RangeSet
+
+    has_unsent(self) -> bool = !self.unsent.is_empty()
+
+    // How many bytes have been queued in all.
+    queued(self) -> usize = self.data.len()
+
+    // Queues bytes TLS wrote at this level.
+    push(*self, b: []const u8)
+        if b.len == 0 then return
+
+        val lo = u62(self.data.len())
+
+        self.data.extend(b)
+        self.unsent.insert(lo, u62(self.data.len()) - 1)
+    end push
+
+    // Writes one CRYPTO frame of the lowest unsent bytes, as many as fit in `e`, and answers what it
+    // carried. `None`, and nothing written, when nothing is unsent or no byte fits.
+    put_frame(*self, e: *Encoder) -> Option[Sent]
+        if self.unsent.is_empty() then return None
+
+        val r = self.unsent.at(0)
+        val want = usize(r.hi - r.lo) + 1
+        val room = e.remaining()
+        val longest = if want < room then want else room
+        val overhead = 1 + varint_len(r.lo) + varint_len(u62(longest))
+
+        if room <= overhead then return None
+
+        val n = if want < room - overhead then want else room - overhead
+        val start = usize(r.lo)
+
+        if !Frame.Crypto(r.lo, self.data.view()[start..<start + n]).put(e) then return None
+
+        self.unsent.remove(r.lo, r.lo + u62(n) - 1)
+        Some(Sent.CryptoData(r.lo, u32(n)))
+    end put_frame
+
+    // Marks `len` bytes from `offset` to be sent again, as when the packet carrying them is lost.
+    requeue(*self, offset: u62, len: u32)
+        if len == 0 || u64(offset) + u64(len) > u64(self.data.len()) then return
+
+        self.unsent.insert(offset, offset + u62(len) - 1)
+    end requeue
+
+    clear(*self)
+        self.data.clear()
+        self.unsent.clear()
+    end clear
+end CryptoSend
+
+crypto_send() -> CryptoSend = CryptoSend(buf(), range_set(CRYPTO_RANGES))
+
+// The receiving half of one level's CRYPTO stream: bytes that arrive ahead of the next one TLS is
+// waiting for are held, at most `CRYPTO_BUFFER_LIMIT` past it, until the gap fills.
+struct CryptoRecv
+    // The offset of the next byte TLS is waiting for.
+    next: u62
+    // The bytes from `next` on that arrived early; `held[i]` is offset `next + i`, meaningful where
+    // `present` says it arrived.
+    held: Buf[u8]
+    present: RangeSet
+
+    // Takes in a CRYPTO frame's `data` at `offset` and appends to `ready` every byte that is now in
+    // order, for TLS. CRYPTO_BUFFER_EXCEEDED when the frame reaches too far ahead (RFC 9000 §7.5).
+    receive(*self, offset: u62, data: []const u8, ready: *Buf[u8]) -> Result[unit, TransportError]
+        val end = u64(offset) + u64(data.len)
+
+        if end <= u64(self.next) then return Ok(())
+        if end > u64(self.next) + u64(CRYPTO_BUFFER_LIMIT) then return Err(CryptoBufferExceeded)
+
+        // What lies before `next` was delivered already.
+        val skip = if offset < self.next then usize(self.next - offset) else 0
+        val fresh = data[skip..]
+        val at = offset + u62(skip)
+
+        if at == self.next && self.present.is_empty()
+            ready.extend(fresh)
+            self.next += u62(fresh.len)
+            return Ok(())
+
+        val rel = usize(at - self.next)
+
+        while self.held.len() < rel + fresh.len
+            self.held.push(0)
+
+        for i in 0..<fresh.len
+            self.held[rel + i] = fresh[i]
+
+        self.present.insert(at, at + u62(fresh.len) - 1)
+
+        val first = self.present.at(0)
+
+        if first.lo != self.next then return Ok(())
+
+        val n = usize(first.hi - first.lo) + 1
+
+        ready.extend(self.held.view()[..<n])
+
+        var rest: Buf[u8] = buf()
+
+        rest.extend(self.held.view()[n..])
+        self.held = rest
+        self.present.remove(first.lo, first.hi)
+        self.next += u62(n)
+        Ok(())
+    end receive
+
+    clear(*self)
+        self.held.clear()
+        self.present.clear()
+    end clear
+end CryptoRecv
+
+crypto_recv() -> CryptoRecv = CryptoRecv(0, buf(), range_set(CRYPTO_RANGES))
+
+// The handshake's side of a connection: driving TLS and acting on what it yields.
+impl Connection
+    // Hands TLS the CRYPTO frame that arrived in space `id`, and drives the handshake on when that
+    // gave it anything.
+    private[quic] on_crypto(*self, id: SpaceId, offset: u62, data: []const u8) -> Result[unit, TransportError]
+        var ready: Buf[u8] = buf()
+
+        self.spaces[space_index(id)].crypto_recv.receive(offset, data, &ready)?
+
+        if ready.len() == 0 then return Ok(())
+
+        self.tls.provide(level_of(id), ready.view())
+        self.drive_tls()
+    end on_crypto
+
+    // Advances the handshake and acts on everything it produced, in the order it produced it. A TLS
+    // failure closes the connection with the alert TLS sent, as CRYPTO_ERROR (RFC 9001 §4.8).
+    private[quic] drive_tls(*self) -> Result[unit, TransportError]
+        val step = self.tls.advance()
+
+        loop
+            val event = self.tls.poll() match
+                Some(e) -> e
+                None -> break
+
+            self.on_tls_event(event)?
+        end loop
+
+        step match
+            Ok(Done) ->
+                if !self.handshake_complete then self.on_handshake_complete()
+            Ok(Wants) -> ()
+            Err(e) ->
+                // An alert, when TLS sent one, was acted on above; a failure without one is TLS's
+                // internal_error.
+                self.tls_failure = e.message
+                return Err(Crypto(80))
+
+        Ok(())
+    end drive_tls
+
+    private on_tls_event(*self, event: TlsEvent) -> Result[unit, TransportError]
+        event match
+            Secret(level, write, secret) ->
+                var s = secret
+
+                val made =
+                    self.tls.suite() match
+                        Some(suite) -> packet_keys(suite, s.view())
+                        None -> Err(Error(0, 0, "TLS yielded a secret before its suite was known", 0))
+
+                wipe(s.view_mut())
+
+                val keys = made match
+                    Ok(k) -> k
+                    Err(e) ->
+                        self.tls_failure = e.message
+                        return Err(InternalError)
+
+                space_of_level(level) match
+                    Some(id) ->
+                        val i = space_index(id)
+
+                        if write then self.spaces[i].write_keys = Some(keys) else self.spaces[i].read_keys = Some(keys)
+                    // 0-RTT keys: early data is not sent or accepted by this version.
+                    None -> ()
+            Send(level, data) ->
+                space_of_level(level) match
+                    Some(id) -> self.spaces[space_index(id)].crypto_send.push(data.view())
+                    None -> ()
+            PeerParams(data) -> self.on_peer_params(data.view())?
+            Alert(code) ->
+                self.tls_failure = s"TLS alert ${code}"
+                return Err(Crypto(code))
+
+        Ok(())
+    end on_tls_event
+
+    // Reads and checks the peer's transport parameters: the codec's rules (RFC 9000 §18.2), then
+    // that the connection IDs they name are the ones the packets used (§7.3). Any mismatch is
+    // TRANSPORT_PARAMETER_ERROR.
+    private on_peer_params(*self, data: []const u8) -> Result[unit, TransportError]
+        val p = decode_params(data, self.role == Side.Client)?
+
+        // Both ends name the Source Connection ID of their first Initial.
+        if p.initial_scid != Some(self.peer_initial_scid) then return Err(TransportParameterError)
+
+        if self.role == Side.Client
+            // The server names the Destination Connection ID the client first chose, and a Retry's
+            // Source Connection ID only when it sent one, which this version does not take.
+            if p.original_dcid != Some(self.original_dcid) then return Err(TransportParameterError)
+            if p.retry_scid.is_some() then return Err(TransportParameterError)
+
+        self.peer_params = Some(p)
+        Ok(())
+    end on_peer_params
+end Connection

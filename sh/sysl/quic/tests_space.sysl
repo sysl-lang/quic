@@ -1,0 +1,408 @@
+module sh.sysl.quic
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Packet-number spaces and the CRYPTO streams, one rule at a time: when an ACK is owed and what it
+// says, duplicates, acknowledgements of what was sent, discarding, and CRYPTO data sent in pieces
+// and reassembled out of order.
+
+// 25 ms, the default max_ack_delay, in microseconds.
+private val MAX_ACK_DELAY: u64 = 25_000
+
+// The ACK frame a space writes now, decoded back.
+private ack_written(sp: *PacketSpace, now: u64, exponent: u64) -> AckFrame
+    var out = [u8(0); 256]
+    var e = encoder(out[..])
+    var frames: Buf[Sent] = buf()
+
+    assert(sp.put_ack_frame(&e, now, exponent, &frames), "an ACK frame is written")
+    assert_eq(frames.len(), 1)
+
+    var r = reader(out[..<e.pos])
+
+    decode_frame(&r).unwrap() match
+        Ack(a) -> a
+        _ ->
+            assert(false, "the frame is an ACK")
+            AckFrame(0, 0, 0, 0, out[..<0], None)
+end ack_written
+
+private sent_packet(pn: u62, frames: Buf[Sent]) -> SentPacket = SentPacket(pn, 0, 100, true, frames)
+
+// -- when an ACK is owed ---------------------------------------------------------------------------
+
+@test
+initial_and_handshake_packets_are_acknowledged_at_once()
+    for id in [SpaceId.Initial, SpaceId.Handshake]
+        var sp = packet_space(id)
+
+        sp.on_received(0, true, 100, MAX_ACK_DELAY)
+
+        assert(sp.ack_due(100), s"${id} acks at once")
+        assert(sp.ack_deadline == Some(100), "due now")
+
+@test
+an_application_packet_is_acknowledged_within_max_ack_delay()
+    var sp = packet_space(SpaceId.Data)
+
+    sp.on_received(0, true, 100, MAX_ACK_DELAY)
+
+    assert(!sp.ack_due(100), "not at once")
+    assert(!sp.ack_due(100 + MAX_ACK_DELAY - 1), "not a microsecond early")
+    assert(sp.ack_due(100 + MAX_ACK_DELAY), "due at max_ack_delay")
+
+@test
+a_second_ack_eliciting_packet_makes_the_ack_due_at_once()
+    var sp = packet_space(SpaceId.Data)
+
+    sp.on_received(0, true, 100, MAX_ACK_DELAY)
+    sp.on_received(1, true, 200, MAX_ACK_DELAY)
+
+    assert(sp.ack_due(200), "two waiting")
+    assert(sp.ack_deadline == Some(200), "the deadline moved earlier")
+
+@test
+a_packet_out_of_order_makes_the_ack_due_at_once()
+    // A gap above the largest.
+    var gap = packet_space(SpaceId.Data)
+
+    gap.on_received(2, true, 100, MAX_ACK_DELAY)
+    assert(gap.ack_due(100), "the first packet is not 0")
+
+    // A packet below the largest.
+    var late = packet_space(SpaceId.Data)
+
+    late.on_received(0, false, 100, MAX_ACK_DELAY)
+    late.on_received(3, false, 110, MAX_ACK_DELAY)
+    late.on_received(1, true, 120, MAX_ACK_DELAY)
+    assert(late.ack_due(120), "a packet below the largest")
+
+    // In order is not out of order.
+    var ordered = packet_space(SpaceId.Data)
+
+    ordered.on_received(0, false, 100, MAX_ACK_DELAY)
+    ordered.on_received(1, true, 110, MAX_ACK_DELAY)
+    assert(!ordered.ack_due(110), "the next one in order waits")
+
+@test
+packets_that_elicit_nothing_owe_no_ack()
+    var sp = packet_space(SpaceId.Initial)
+
+    sp.on_received(0, false, 100, MAX_ACK_DELAY)
+
+    assert(!sp.ack_pending && !sp.ack_due(100), "no ACK owed")
+    assert(sp.received.contains(0), "but the packet is recorded, for the next ACK")
+
+@test
+a_received_packet_number_is_a_duplicate()
+    var sp = packet_space(SpaceId.Data)
+
+    assert(!sp.is_duplicate(5), "not yet")
+    sp.on_received(5, true, 100, MAX_ACK_DELAY)
+    assert(sp.is_duplicate(5) && !sp.is_duplicate(4) && !sp.is_duplicate(6), "5 alone")
+
+// -- what an ACK says ----------------------------------------------------------------------------
+
+@test
+an_ack_frame_reports_every_range_and_the_delay_scaled_by_the_exponent()
+    var sp = packet_space(SpaceId.Data)
+
+    for pn in [u62(0), 1, 2, 5, 7, 8]
+        sp.on_received(pn, true, 1_000, MAX_ACK_DELAY)
+
+    // 800 µs after the largest arrived, at exponent 3: 100.
+    val a = ack_written(&sp, 1_800, 3)
+
+    assert_eq(a.largest, u62(8))
+    assert_eq(a.delay, u62(100))
+
+    var got: Buf[Range] = buf()
+    var rs = a.ranges()
+
+    loop
+        rs.next() match
+            Some(r) -> got.push(r)
+            None -> break
+    end loop
+
+    assert_eq(got.len(), 3)
+    assert(got[0] == Range(7, 8) && got[1] == Range(5, 5) && got[2] == Range(0, 2), "the ranges, newest first")
+
+    // Writing it settles what was owed.
+    assert(!sp.ack_pending && sp.ack_deadline.is_none(), "nothing owed")
+    assert_eq(sp.ack_eliciting_unacked, 0)
+
+@test
+the_ack_delay_is_measured_from_the_largest_packet_not_the_latest()
+    var sp = packet_space(SpaceId.Data)
+
+    sp.on_received(9, true, 1_000, MAX_ACK_DELAY)
+    sp.on_received(4, true, 5_000, MAX_ACK_DELAY)
+
+    assert_eq(ack_written(&sp, 9_000, 0).delay, u62(8_000))
+
+@test
+no_ack_is_written_with_nothing_received()
+    var sp = packet_space(SpaceId.Initial)
+    var out = [u8(0); 64]
+    var e = encoder(out[..])
+    var frames: Buf[Sent] = buf()
+
+    assert(!sp.put_ack_frame(&e, 0, 3, &frames), "nothing to acknowledge")
+    assert_eq(e.pos, 0)
+    assert_eq(frames.len(), 0)
+
+// -- acknowledgements of what was sent -------------------------------------------------------------
+
+@test
+a_space_refuses_an_ack_of_a_packet_never_sent()
+    var sp = packet_space(SpaceId.Data)
+
+    sp.take_pn()
+    sp.take_pn()
+
+    assert(sp.on_ack(AckFrame(2, 0, 0, 0, [u8(0)][..<0], None)) == Err(ProtocolViolation), "2 was never sent")
+    assert(sp.on_ack(AckFrame(1, 0, 0, 0, [u8(0)][..<0], None)).is_ok(), "1 was")
+    assert(sp.largest_acked == Some(1), "the largest acked")
+
+@test
+an_ack_removes_exactly_the_packets_it_covers()
+    var sp = packet_space(SpaceId.Data)
+
+    for _ in 0..<6
+        val pn = sp.take_pn()
+
+        sp.on_sent(sent_packet(pn, buf()))
+
+    // Packets 4 and 5, and 1: largest 5, first range 1, then a gap of 1 (2 and 3) and a range of 0.
+    sp.on_ack(AckFrame(5, 0, 1, 1, [u8(1), 0][..], None)).unwrap()
+
+    assert_eq(sp.sent.len(), 3)
+    assert(sp.sent[0].pn == 0 && sp.sent[1].pn == 2 && sp.sent[2].pn == 3, "0, 2 and 3 remain")
+
+    // The same ACK again changes nothing.
+    sp.on_ack(AckFrame(5, 0, 1, 1, [u8(1), 0][..], None)).unwrap()
+    assert_eq(sp.sent.len(), 3)
+
+@test
+an_acknowledged_ack_stops_old_ranges_being_reported()
+    var sp = packet_space(SpaceId.Data)
+
+    for pn in [u62(0), 1, 2, 3, 7]
+        sp.on_received(pn, true, 0, MAX_ACK_DELAY)
+
+    var frames: Buf[Sent] = buf()
+    var out = [u8(0); 64]
+    var e = encoder(out[..])
+
+    assert(sp.put_ack_frame(&e, 0, 3, &frames), "the ACK is written")
+
+    val pn = sp.take_pn()
+
+    sp.on_sent(sent_packet(pn, frames))
+    sp.on_ack(AckFrame(pn, 0, 0, 0, [u8(0)][..<0], None)).unwrap()
+
+    // Everything below 7 is forgotten, and counts as a duplicate from now on.
+    assert(sp.received.min() == Some(7), "only 7 is kept")
+    assert(sp.is_duplicate(3) && sp.is_duplicate(5) && sp.is_duplicate(7), "at or below the floor")
+    assert(!sp.is_duplicate(8), "above it")
+
+@test
+a_discarded_space_sends_and_accepts_nothing_and_owes_nothing()
+    var sp = packet_space(SpaceId.Handshake)
+    val k = initial_keys([u8(1), 2, 3, 4, 5, 6, 7, 8][..]).unwrap()
+
+    sp.read_keys = Some(k.client)
+    sp.write_keys = Some(k.server)
+    sp.on_received(0, true, 0, MAX_ACK_DELAY)
+    sp.on_sent(sent_packet(sp.take_pn(), buf()))
+    sp.crypto_send.push([u8(1), 2, 3][..])
+
+    assert(sp.can_send() && sp.can_receive() && sp.ack_pending, "live")
+
+    sp.discard()
+
+    assert(!sp.can_send() && !sp.can_receive(), "no keys")
+    assert(!sp.ack_pending && !sp.ack_due(1_000_000), "no ACK owed")
+    assert_eq(sp.sent.len(), 0)
+    assert(!sp.crypto_send.has_unsent(), "no CRYPTO data")
+
+    // A packet recorded after the discard owes nothing either.
+    sp.on_received(1, true, 0, MAX_ACK_DELAY)
+    assert(!sp.ack_pending, "still nothing owed")
+
+// -- the CRYPTO stream, sending --------------------------------------------------------------------
+
+private bytes(n: usize) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    for i in 0..<n
+        out.push(u8(i % 251))
+
+    out
+end bytes
+
+// The CRYPTO frame in `out[..<n]`, decoded.
+private crypto_in(out: []const u8) -> (u62, Buf[u8])
+    var r = reader(out)
+
+    decode_frame(&r).unwrap() match
+        Crypto(offset, data) ->
+            var b: Buf[u8] = buf()
+
+            b.extend(data)
+            (offset, b)
+        _ ->
+            assert(false, "a CRYPTO frame")
+            (0, buf())
+end crypto_in
+
+@test
+crypto_data_is_sent_in_frames_that_fit_and_in_order()
+    var cs = crypto_send()
+    val data = bytes(50)
+
+    cs.push(data.view())
+
+    // Twenty bytes of room: a type byte, an offset and a length of one byte each, then 17 bytes.
+    var out = [u8(0); 20]
+    var e = encoder(out[..])
+
+    assert(cs.put_frame(&e) == Some(Sent.CryptoData(0, 17)), "17 bytes from 0")
+    assert_eq(e.pos, 20)
+
+    val (o1, d1) = crypto_in(out[..])
+
+    assert(o1 == 0 && d1.view() == data.view()[..<17], "the first 17 bytes")
+
+    var rest = [u8(0); 100]
+    var e2 = encoder(rest[..])
+
+    assert(cs.put_frame(&e2) == Some(Sent.CryptoData(17, 33)), "the other 33")
+
+    val (o2, d2) = crypto_in(rest[..<e2.pos])
+
+    assert(o2 == 17 && d2.view() == data.view()[17..], "from 17 on")
+    assert(!cs.has_unsent() && cs.put_frame(&e2).is_none(), "nothing left")
+
+@test
+no_crypto_frame_is_written_without_room_for_a_byte()
+    var cs = crypto_send()
+
+    cs.push(bytes(10).view())
+
+    var out = [u8(0); 3]
+    var e = encoder(out[..])
+
+    assert(cs.put_frame(&e).is_none(), "three bytes hold only the frame's head")
+    assert_eq(e.pos, 0)
+    assert(cs.has_unsent(), "still queued")
+
+@test
+requeued_crypto_data_is_sent_again_from_its_offset()
+    var cs = crypto_send()
+    val data = bytes(40)
+
+    cs.push(data.view())
+
+    var out = [u8(0); 100]
+    var e = encoder(out[..])
+
+    cs.put_frame(&e)
+
+    // Bytes 10 to 19 were lost.
+    cs.requeue(10, 10)
+
+    var again = [u8(0); 100]
+    var e2 = encoder(again[..])
+
+    assert(cs.put_frame(&e2) == Some(Sent.CryptoData(10, 10)), "the lost range")
+
+    val (o, d) = crypto_in(again[..<e2.pos])
+
+    assert(o == 10 && d.view() == data.view()[10..<20], "the same bytes")
+
+    // A range past what was queued is not taken.
+    cs.requeue(35, 10)
+    assert(!cs.has_unsent(), "nothing past the end")
+
+@test
+crypto_data_pushed_later_follows_on_from_the_offset_reached()
+    var cs = crypto_send()
+
+    cs.push(bytes(5).view())
+    cs.push([u8(0)][..<0])
+    cs.push(bytes(5).view())
+
+    var out = [u8(0); 100]
+    var e = encoder(out[..])
+
+    assert(cs.put_frame(&e) == Some(Sent.CryptoData(0, 10)), "one run of ten")
+    assert_eq(cs.queued(), 10)
+
+// -- the CRYPTO stream, receiving ------------------------------------------------------------------
+
+@test
+crypto_data_in_order_is_handed_on_at_once()
+    var cr = crypto_recv()
+    var ready: Buf[u8] = buf()
+    val data = bytes(30)
+
+    cr.receive(0, data.view()[..<10], &ready).unwrap()
+    cr.receive(10, data.view()[10..], &ready).unwrap()
+
+    assert(ready.view() == data.view(), "all of it, in order")
+    assert_eq(cr.next, u62(30))
+
+@test
+crypto_data_out_of_order_is_held_until_the_gap_fills()
+    var cr = crypto_recv()
+    var ready: Buf[u8] = buf()
+    val data = bytes(30)
+
+    cr.receive(20, data.view()[20..], &ready).unwrap()
+    cr.receive(10, data.view()[10..<20], &ready).unwrap()
+
+    assert_eq(ready.len(), 0)
+
+    cr.receive(0, data.view()[..<10], &ready).unwrap()
+
+    assert(ready.view() == data.view(), "all thirty, in order, once the start arrived")
+    assert_eq(cr.next, u62(30))
+
+@test
+crypto_data_received_again_is_not_handed_on_twice()
+    var cr = crypto_recv()
+    var ready: Buf[u8] = buf()
+    val data = bytes(30)
+
+    cr.receive(0, data.view()[..<20], &ready).unwrap()
+    cr.receive(0, data.view()[..<20], &ready).unwrap()
+
+    // Overlapping: 10 to 29, of which 20 to 29 are new.
+    cr.receive(10, data.view()[10..], &ready).unwrap()
+
+    assert(ready.view() == data.view(), "each byte once")
+
+@test
+crypto_data_overlapping_what_is_held_is_merged()
+    var cr = crypto_recv()
+    var ready: Buf[u8] = buf()
+    val data = bytes(30)
+
+    cr.receive(15, data.view()[15..<25], &ready).unwrap()
+    cr.receive(10, data.view()[10..<30], &ready).unwrap()
+    cr.receive(0, data.view()[..<12], &ready).unwrap()
+
+    assert(ready.view() == data.view(), "the overlaps agree and fill in")
+
+@test
+crypto_data_too_far_ahead_is_crypto_buffer_exceeded()
+    var cr = crypto_recv()
+    var ready: Buf[u8] = buf()
+    val one = [u8(1)]
+
+    // The last byte the buffer holds is accepted; the next is not.
+    assert(cr.receive(u62(CRYPTO_BUFFER_LIMIT) - 1, one[..], &ready).is_ok(), "the last byte in reach")
+    assert(cr.receive(u62(CRYPTO_BUFFER_LIMIT), one[..], &ready) == Err(CryptoBufferExceeded), "one past it")

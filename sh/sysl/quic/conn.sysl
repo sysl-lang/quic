@@ -1,0 +1,658 @@
+module sh.sysl.quic
+
+// A connection: the state machine joining the packet-number spaces, packet protection and the TLS
+// handshake (RFC 9000 §§5–10, RFC 9001 §4).
+//
+// **Sans-I/O.** A connection is handed datagrams and the time, and asked for datagrams to send and
+// when it next needs to be asked; it never reads a socket or a clock.
+//
+// The handshake runs Initial → Handshake → 1-RTT. The client discards its Initial keys when it first
+// sends a Handshake packet, the server when it first processes one (RFC 9001 §4.9.1); each end
+// discards its Handshake keys once the handshake is confirmed — the server when it completes, the
+// client when HANDSHAKE_DONE arrives (§4.9.2). From then on no packet of a discarded space is sent,
+// and one that arrives is dropped unread.
+
+import sh.sysl.openssl.{Client, Server, QuicTls, quic_client, quic_server}
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_lossy
+
+// The largest datagram sent: the size every IPv4 and IPv6 path must carry (RFC 9000 §14). Larger
+// ones wait for path MTU discovery.
+val MAX_DATAGRAM: usize = 1200
+
+// The least room worth starting another packet in a datagram for: its header, an ACK frame or a
+// CRYPTO frame's worth of bytes, and the tag.
+private val MIN_PACKET_ROOM: usize = 96
+
+// The shortest Destination Connection ID a client's first Initial may carry (RFC 9000 §7.2).
+val MIN_INITIAL_DCID_LEN: usize = 8
+
+// The caller's own mistake: API misuse or a configuration that cannot work.
+struct QuicError derives Eq, Display
+    what: string
+
+// Which end of a connection this is.
+enum Side derives Eq, Display
+    Client
+    Server
+
+// The TLS context a configuration's connections are made from.
+enum Tls
+    ClientTls(of: &sync Client)
+    ServerTls(of: &sync Server)
+
+// Everything an endpoint needs, shared read-only by every connection it makes.
+struct Config
+    transport: Transport
+    tls: Tls
+    // The length of the connection IDs this endpoint issues: 0 (client only) or 4 through 20.
+    cid_len: u8
+    // 32 bytes keying stateless-reset tokens and token sealing. Survives restarts, so a peer's old
+    // token still validates.
+    static_key: [32]u8
+
+// The connection ID length a configuration issues unless told otherwise.
+val DEFAULT_CID_LEN: u8 = 8
+
+// A client's configuration. `t`'s values must be ones its transport parameters can carry (RFC 9000
+// §18.2): each below 2^62, `max_udp_payload_size` at least 1200, `ack_delay_exponent` at most 20,
+// `max_ack_delay_ms` below 2^14, `active_connection_id_limit` at least 2.
+//
+// **ALPN is the TLS context's**: QUIC requires it (RFC 9001 §8.1), and a handshake without a protocol
+// in common fails with TLS's no_application_protocol alert.
+client_config(tls: &sync Client, t: Transport) -> Result[&sync Config, QuicError]
+    check_transport(t)?
+
+    val made: &sync Config = Config(t, Tls.ClientTls(tls), DEFAULT_CID_LEN, [0; 32])
+
+    Ok(made)
+end client_config
+
+// A server's configuration, with `t` checked as `client_config` checks it and `static_key` exactly
+// 32 bytes.
+server_config(tls: &sync Server, t: Transport, static_key: []const u8) -> Result[&sync Config, QuicError]
+    check_transport(t)?
+
+    if static_key.len != 32 then return Err(QuicError(s"a static key is 32 bytes, and this one is ${static_key.len}"))
+
+    var key: [32]u8 = [0; 32]
+
+    for i in 0..<32
+        key[i] = static_key[i]
+
+    val made: &sync Config = Config(t, Tls.ServerTls(tls), DEFAULT_CID_LEN, key)
+
+    Ok(made)
+end server_config
+
+private check_transport(t: Transport) -> Result[unit, QuicError]
+    val limit = u64(MAX_VARINT)
+    val fields = [t.max_idle_timeout_ms, t.max_udp_payload_size, t.initial_max_data, t.initial_max_stream_data_bidi_local,
+        t.initial_max_stream_data_bidi_remote, t.initial_max_stream_data_uni, t.initial_max_streams_bidi, t.initial_max_streams_uni,
+        t.ack_delay_exponent, t.max_ack_delay_ms, t.active_connection_id_limit, t.max_datagram_frame_size]
+
+    for v in fields
+        if v > limit then return Err(QuicError(s"a transport value is at most 2^62 - 1, and ${v} is not"))
+
+    // The parameters' own rules, which writing them checks.
+    var scratch = [u8(0); 256]
+    var e = encoder(scratch[..])
+
+    if !put_params(&e, params_of(t, empty_cid(), None), false)
+        return Err(QuicError("a transport value is outside what RFC 9000 §18.2 allows"))
+
+    Ok(())
+end check_transport
+
+// The transport parameters a `Transport` announces, from an end whose first Source Connection ID is
+// `scid`; a server also names the client's first Destination Connection ID, `original_dcid`.
+private[quic] params_of(t: Transport, scid: ConnectionId, original_dcid: Option[ConnectionId]) -> TransportParams
+    var p = default_params()
+
+    p.original_dcid = original_dcid
+    p.max_idle_timeout = u62(t.max_idle_timeout_ms)
+    p.max_udp_payload_size = u62(t.max_udp_payload_size)
+    p.initial_max_data = u62(t.initial_max_data)
+    p.initial_max_stream_data_bidi_local = u62(t.initial_max_stream_data_bidi_local)
+    p.initial_max_stream_data_bidi_remote = u62(t.initial_max_stream_data_bidi_remote)
+    p.initial_max_stream_data_uni = u62(t.initial_max_stream_data_uni)
+    p.initial_max_streams_bidi = u62(t.initial_max_streams_bidi)
+    p.initial_max_streams_uni = u62(t.initial_max_streams_uni)
+    p.ack_delay_exponent = u62(t.ack_delay_exponent)
+    p.max_ack_delay = u62(t.max_ack_delay_ms)
+    p.disable_active_migration = t.disable_active_migration
+    p.active_connection_id_limit = u62(t.active_connection_id_limit)
+    p.initial_scid = Some(scid)
+    p.max_datagram_frame_size = u62(t.max_datagram_frame_size)
+    p
+end params_of
+
+// Why a connection ended.
+struct Close derives Eq, Display
+    by_peer: bool
+    // Transport (RFC 9000 §20.1) or application code space.
+    application: bool
+    code: u64
+    reason: string
+    kind: CloseKind
+
+enum CloseKind derives Eq, Display
+    Error
+    IdleTimeout
+    StatelessReset
+    VersionMismatch
+
+// What happened on a connection, oldest first.
+enum Event derives Eq, Display
+    // The handshake completed: 1-RTT keys in both directions.
+    Connected
+    // HANDSHAKE_DONE seen (client) or sent (server); the Handshake keys are gone.
+    HandshakeConfirmed
+    Closed(why: Close)
+end Event
+
+// Where a connection is in its life.
+private[quic] enum Phase derives Eq, Display
+    Open
+    // A CONNECTION_CLOSE is to be sent.
+    Closing
+    // This end's CONNECTION_CLOSE went out; nothing more is sent.
+    Closed
+    // The peer closed; nothing more is sent (RFC 9000 §10.2.2).
+    Draining
+end Phase
+
+// One QUIC connection, at either end.
+struct Connection
+    private[quic] role: Side
+    private[quic] config: &sync Config
+    private[quic] tls: &QuicTls
+    // Initial, Handshake and application data, by `space_index`.
+    private[quic] spaces: [3]PacketSpace
+
+    // The ID this end receives on, and the one it sends to.
+    private[quic] local_cid: ConnectionId
+    private[quic] remote_cid: ConnectionId
+    // The Destination Connection ID of the client's first Initial, which the Initial keys come from.
+    private[quic] original_dcid: ConnectionId
+    // The Source Connection ID of the peer's first Initial, which its transport parameters must name.
+    private[quic] peer_initial_scid: ConnectionId
+    // A client: whether the server's first Initial has been processed, which fixes `remote_cid`.
+    private[quic] heard_from_peer: bool
+
+    private[quic] peer_params: Option[TransportParams]
+    private[quic] alpn_chosen: Option[string]
+    private[quic] handshake_complete: bool
+    private[quic] confirmed: bool
+    // A server: HANDSHAKE_DONE is still to be sent.
+    private[quic] handshake_done_pending: bool
+
+    private[quic] phase: Phase
+    private[quic] close_code: u62
+    private[quic] close_frame_type: u62
+    // The type of the frame being processed, for the CONNECTION_CLOSE an error in it sends.
+    private[quic] frame_in_hand: u62
+    // What TLS said when it failed, for the local `Closed` event.
+    private[quic] tls_failure: string
+
+    private[quic] events: Buf[Event]
+    private[quic] polled: usize
+
+    // Protected packets dropped unread: no keys for their space, a discarded space, a duplicate, or
+    // one that did not open.
+    private[quic] dropped: u64
+
+    side(self) -> Side = self.role
+
+    // The application protocol ALPN settled on, once the handshake is complete.
+    alpn(self) -> Option[string] = self.alpn_chosen
+
+    is_established(self) -> bool = self.handshake_complete && self.phase == Phase.Open
+
+    // The next event, oldest first.
+    poll(*self) -> Option[Event]
+        if self.polled == self.events.len()
+            if self.polled > 0
+                self.events.clear()
+                self.polled = 0
+
+            return None
+
+        val event = self.events[self.polled]
+
+        self.polled += 1
+        Some(event)
+    end poll
+
+    // When `transmit` must next be called even if nothing arrives: the earliest delayed ACK.
+    // `None` when nothing is pending.
+    deadline(self) -> Option[u64]
+        if self.phase != Phase.Open then return None
+
+        var soonest: Option[u64] = None
+
+        for i in 0..<3
+            if !self.spaces[i].can_send() || !self.spaces[i].ack_pending then continue
+
+            if self.spaces[i].ack_deadline is Some(d) then soonest = Some(sooner(soonest, d))
+
+        soonest
+    end deadline
+
+    // -- receiving -------------------------------------------------------------------------------
+
+    // A datagram arrived at `now`. It is decrypted in place, so `datagram` is changed. Packets that
+    // do not parse, do not open or belong to no live space are dropped (RFC 9000 §12.2); an error in
+    // one that opened closes the connection.
+    private[quic] receive(*self, now: u64, datagram: []u8)
+        if self.phase != Phase.Open then return
+
+        var walk = packets(datagram, usize(self.local_cid.len))
+
+        loop
+            val h = walk.next() match
+                Some(Ok(h)) -> h
+                _ -> break
+
+            self.frame_in_hand = 0
+
+            self.receive_packet(now, datagram, h) match
+                Ok(_) -> ()
+                Err(e) ->
+                    self.close_with(e)
+                    return
+
+            if self.phase != Phase.Open then return
+        end loop
+    end receive
+
+    private receive_packet(*self, now: u64, datagram: []u8, h: Header) -> Result[unit, TransportError]
+        val id = space_of_packet(h.kind) match
+            Some(id) -> id
+            None -> return Ok(())
+
+        val i = space_index(id)
+
+        // 0-RTT is not accepted by this version; a server not yet complete opens no 1-RTT packet
+        // (RFC 9001 §5.7).
+        val refused = h.kind == ZeroRtt || (id == SpaceId.Data && self.role == Side.Server && !self.handshake_complete)
+
+        if refused || !self.addressed_here(h) || !self.spaces[i].can_receive()
+            self.dropped += 1
+            return Ok(())
+
+        val packet = datagram[h.start..<h.end]
+        val keys = self.spaces[i].read_keys.unwrap()
+
+        val opened = keys.unprotect(packet, h.pn_offset - h.start, self.spaces[i].largest_received) match
+            Some(o) -> o
+            None ->
+                self.dropped += 1
+                return Ok(())
+
+        // Reserved bits are checked only once the packet has opened (RFC 9000 §17.2).
+        if opened.reserved_bits() != 0 then return Err(ProtocolViolation)
+
+        if self.spaces[i].is_duplicate(opened.pn)
+            self.dropped += 1
+            return Ok(())
+
+        // The client sends to the Source Connection ID of the server's first Initial (§7.2).
+        if self.role == Side.Client && id == SpaceId.Initial && !self.heard_from_peer
+            val scid = connection_id(h.scid).unwrap()
+
+            self.remote_cid = scid
+            self.peer_initial_scid = scid
+            self.heard_from_peer = true
+
+        val eliciting = self.process_frames(h.kind, id, packet[opened.start..<opened.end])?
+
+        self.spaces[i].on_received(opened.pn, eliciting, now, self.config.transport.max_ack_delay_ms * 1000)
+
+        // A server discards its Initial keys once it has processed a Handshake packet.
+        if self.role == Side.Server && id == SpaceId.Handshake && !self.spaces[0].discarded then self.spaces[0].discard()
+
+        Ok(())
+    end receive_packet
+
+    // Whether a packet is for this connection: its Destination Connection ID is the one this end
+    // issued, or, for a server's Initials, the one the client first chose.
+    private addressed_here(self, h: Header) -> bool
+        // The IDs are sliced directly: `ConnectionId.view` takes `*self`, which a field read
+        // through `self` is not.
+        if h.dcid == self.local_cid.bytes[..<usize(self.local_cid.len)] then return true
+
+        self.role == Side.Server && h.kind == Initial && h.dcid == self.original_dcid.bytes[..<usize(self.original_dcid.len)]
+    end addressed_here
+
+    // Acts on every frame of a packet's payload and answers whether the packet was ack-eliciting.
+    // A payload with no frames, or a frame its packet type may not carry, is PROTOCOL_VIOLATION
+    // (RFC 9000 §12.4).
+    private process_frames(*self, kind: PacketType, id: SpaceId, payload: []const u8) -> Result[bool, TransportError]
+        if payload.len == 0 then return Err(ProtocolViolation)
+
+        var r = reader(payload)
+        var eliciting = false
+
+        while !r.is_empty()
+            val f = decode_frame(&r)?
+
+            self.frame_in_hand = f.frame_type()
+
+            if !permitted(kind, f) then return Err(ProtocolViolation)
+            if f.is_ack_eliciting() then eliciting = true
+
+            f match
+                Ack(a) -> self.spaces[space_index(id)].on_ack(a)?
+                Crypto(offset, data) -> self.on_crypto(id, offset, data)?
+                ConnectionClose(code, _, reason) ->
+                    self.on_peer_close(false, code, reason)
+                    return Ok(eliciting)
+                ApplicationClose(code, reason) ->
+                    self.on_peer_close(true, code, reason)
+                    return Ok(eliciting)
+                HandshakeDone ->
+                    // Only a server sends it (RFC 9000 §19.20).
+                    if self.role == Side.Server then return Err(ProtocolViolation)
+
+                    self.confirm()
+                // PADDING and PING ask nothing more. Streams, flow control, connection IDs, paths,
+                // tokens and datagrams are not acted on by this version; they are still decoded, so
+                // a malformed one closes the connection.
+                _ -> ()
+
+            if self.phase != Phase.Open then return Ok(eliciting)
+        end while
+
+        Ok(eliciting)
+    end process_frames
+
+    // The handshake completed: TLS has its Finished from the peer and both directions have 1-RTT
+    // keys. A server's handshake is confirmed by that alone, and it tells the client with
+    // HANDSHAKE_DONE (RFC 9001 §4.1.2).
+    private[quic] on_handshake_complete(*self)
+        self.handshake_complete = true
+        self.alpn_chosen = self.tls.alpn()
+        self.events.push(Event.Connected)
+
+        if self.role == Side.Server
+            self.handshake_done_pending = true
+            self.confirm()
+    end on_handshake_complete
+
+    // The handshake is confirmed: the Handshake keys go (RFC 9001 §4.9.2).
+    private confirm(*self)
+        if self.confirmed then return
+
+        self.confirmed = true
+        self.spaces[1].discard()
+        self.events.push(Event.HandshakeConfirmed)
+    end confirm
+
+    // -- closing ---------------------------------------------------------------------------------
+
+    // Closes the connection with a transport error found by this end: a CONNECTION_CLOSE goes out in
+    // every space this end still has keys for, since the peer may not yet read the newest
+    // (RFC 9000 §10.2.3).
+    private[quic] close_with(*self, e: TransportError)
+        if self.phase != Phase.Open then return
+
+        self.phase = Phase.Closing
+        self.close_code = e.code()
+        self.close_frame_type = self.frame_in_hand
+        self.events.push(Event.Closed(Close(false, false, u64(e.code()), self.tls_failure, CloseKind.Error)))
+    end close_with
+
+    private on_peer_close(*self, application: bool, code: u62, reason: []const u8)
+        self.phase = Phase.Draining
+        self.events.push(Event.Closed(Close(true, application, u64(code), from_utf8_lossy(reason), CloseKind.Error)))
+    end on_peer_close
+
+    // -- sending ---------------------------------------------------------------------------------
+
+    // The next datagram to send at `now`, written into `out` (at least `MAX_DATAGRAM` bytes): its
+    // length, or `None` when there is nothing to send. Call until `None`.
+    //
+    // A datagram coalesces a packet from each space with something to send, Initial first. **A
+    // client pads every datagram carrying an Initial to 1200 bytes, and a server every one carrying
+    // an ack-eliciting Initial** (RFC 9000 §14.1), with PADDING frames in the datagram's last packet.
+    private[quic] transmit(*self, now: u64, out: []u8) -> Option[usize]
+        if out.len < MAX_DATAGRAM then return None
+        if self.phase != Phase.Open && self.phase != Phase.Closing then return None
+
+        val cap = MAX_DATAGRAM
+        var wants = [false, false, false]
+        var any = false
+
+        for i in 0..<3
+            wants[i] = self.wants_to_send(i, now)
+            any = any || wants[i]
+
+        if !any then return None
+
+        var e = encoder(out[..<cap])
+        var pad = false
+        var sent_handshake = false
+
+        for i in 0..<3
+            if !wants[i] then continue
+            if cap - e.pos < MIN_PACKET_ROOM then break
+
+            var later = false
+
+            for j in i + 1..<3
+                later = later || wants[j]
+
+            if self.put_packet(&e, i, now, &pad, later) && i == 1 then sent_handshake = true
+        end for
+
+        if e.pos == 0 then return None
+
+        if self.phase == Phase.Closing then self.phase = Phase.Closed
+
+        // A client discards its Initial keys once it has sent a Handshake packet.
+        if self.role == Side.Client && sent_handshake && !self.spaces[0].discarded then self.spaces[0].discard()
+
+        Some(e.pos)
+    end transmit
+
+    // Whether space `i` has a packet to send at `now`.
+    private wants_to_send(self, i: usize, now: u64) -> bool
+        if !self.spaces[i].can_send() then return false
+        if self.phase == Phase.Closing then return true
+
+        self.spaces[i].ack_due(now) || self.spaces[i].crypto_send.has_unsent() || (i == 2 && self.handshake_done_pending)
+    end wants_to_send
+
+    // Writes, seals and records one packet of space `i`. `pad` says the datagram must reach 1200
+    // bytes, and becomes so when this packet makes it so; `later` that another space wants to send
+    // after this one, which then carries the padding if there is room for it. `false`, and nothing
+    // written, when nothing fitted.
+    private put_packet(*self, e: *Encoder, i: usize, now: u64, pad: *bool, later: bool) -> bool
+        val start = e.pos
+        val cap = e.out.len
+
+        e.set_limit(cap - PACKET_TAG_LEN)
+
+        val pn = self.spaces[i].next_pn
+        val pn_size = pn_len(pn, self.spaces[i].largest_acked)
+        val kind = if i == 0 then PacketType.Initial elif i == 1 then PacketType.Handshake else PacketType.OneRtt
+        val none: []const u8 = e.out[..<0]
+
+        val mark =
+            if i == 2 then begin_short(e, self.remote_cid, false, false, pn, pn_size)
+            else begin_long(e, kind, QUIC_V1, self.remote_cid, self.local_cid, none, pn, pn_size)
+
+        val m = mark match
+            Some(m) -> m
+            None -> return false
+
+        var frames: Buf[Sent] = buf()
+        var eliciting = false
+
+        if self.phase == Phase.Closing
+            Frame.ConnectionClose(self.close_code, self.close_frame_type, none).put(e)
+        else
+            if self.spaces[i].ack_pending then self.spaces[i].put_ack_frame(e, now, self.ack_exponent(i), &frames)
+
+            if i == 2 && self.handshake_done_pending && Frame.HandshakeDone.put(e)
+                frames.push(Sent.HandshakeDone)
+                self.handshake_done_pending = false
+                eliciting = true
+
+            loop
+                self.spaces[i].crypto_send.put_frame(e) match
+                    Some(s) ->
+                        frames.push(s)
+                        eliciting = true
+                    None -> break
+            end loop
+        end if
+
+        if e.pos == m.pn_offset + m.pn_len
+            e.pos = start
+            return false
+
+        if i == 0 && (self.role == Side.Client || eliciting) then *pad = true
+
+        // This packet pads the datagram when no packet will follow it: none wants to, or one would
+        // not fit after it (a seal may add up to four bytes of its own padding).
+        val last = !later || cap - (e.pos + PACKET_TAG_LEN + 4) < MIN_PACKET_ROOM
+
+        if *pad && last && e.pos + PACKET_TAG_LEN < MIN_INITIAL_DATAGRAM
+            Frame.Padding(MIN_INITIAL_DATAGRAM - PACKET_TAG_LEN - e.pos).put(e)
+
+        val keys = self.spaces[i].write_keys.unwrap()
+
+        if keys.seal(e, m, pn).is_err()
+            e.pos = start
+            return false
+
+        self.spaces[i].take_pn()
+        self.spaces[i].on_sent(SentPacket(pn, now, u32(e.pos - start), eliciting, frames))
+        true
+    end put_packet
+
+    // The ACK Delay exponent of space `i`'s ACK frames: this end's announced one in the application
+    // space, and the default 3 in the others, sent before the peer may have the parameters.
+    private ack_exponent(self, i: usize) -> u64 = if i == 2 then self.config.transport.ack_delay_exponent else 3
+end Connection
+
+// Whether a packet of type `kind` may carry frame `f` (RFC 9000 §12.4, table 3).
+private[quic] permitted(kind: PacketType, f: Frame) -> bool =
+    kind match
+        Initial | Handshake ->
+            f match
+                Padding(_) | Ping | Ack(_) | Crypto(_, _) | ConnectionClose(_, _, _) -> true
+                _ -> false
+        ZeroRtt ->
+            f match
+                Ack(_) | Crypto(_, _) | HandshakeDone | NewToken(_) | PathResponse(_) | RetireConnectionId(_) -> false
+                _ -> true
+        _ -> true
+
+// A fresh connection around its TLS, with the Initial keys made from `original_dcid`.
+private fresh(side: Side, config: &sync Config, tls: &QuicTls, local: ConnectionId, remote: ConnectionId, original_dcid: ConnectionId, peer_scid: ConnectionId) -> Result[&Connection, QuicError]
+    // Sliced directly: `ConnectionId.view` takes `*self`, which a parameter is not.
+    val keys = initial_keys(original_dcid.bytes[..<usize(original_dcid.len)]) match
+        Ok(k) -> k
+        Err(e) -> return Err(QuicError(e.message))
+
+    var spaces = [packet_space(SpaceId.Initial), packet_space(SpaceId.Handshake), packet_space(SpaceId.Data)]
+
+    if side == Side.Client
+        spaces[0].write_keys = Some(keys.client)
+        spaces[0].read_keys = Some(keys.server)
+    else
+        spaces[0].write_keys = Some(keys.server)
+        spaces[0].read_keys = Some(keys.client)
+
+    val made: &Connection = Connection(
+        role = side,
+        config = config,
+        tls = tls,
+        spaces = spaces,
+        local_cid = local,
+        remote_cid = remote,
+        original_dcid = original_dcid,
+        peer_initial_scid = peer_scid,
+        heard_from_peer = side == Side.Server,
+        peer_params = None,
+        alpn_chosen = None,
+        handshake_complete = false,
+        confirmed = false,
+        handshake_done_pending = false,
+        phase = Phase.Open,
+        close_code = 0,
+        close_frame_type = 0,
+        frame_in_hand = 0,
+        tls_failure = "",
+        events = buf(),
+        polled = 0,
+        dropped = 0)
+
+    Ok(made)
+end fresh
+
+// The transport parameters `p` as bytes.
+private encoded_params(p: TransportParams, from_server: bool) -> Result[Buf[u8], QuicError]
+    var scratch = [u8(0); 512]
+    var e = encoder(scratch[..])
+
+    if !put_params(&e, p, from_server) then return Err(QuicError("the transport parameters could not be written"))
+
+    var out: Buf[u8] = buf()
+
+    out.extend(e.written())
+    Ok(out)
+end encoded_params
+
+// A client connection to `server_name`, receiving on `scid` and sending its first Initial to `dcid`,
+// which the client chooses at random and is at least 8 bytes (RFC 9000 §7.2). Its ClientHello is
+// queued, so `transmit` has the first datagram.
+private[quic] client_connection(config: &sync Config, scid: ConnectionId, dcid: ConnectionId, server_name: string) -> Result[&Connection, QuicError]
+    val params = encoded_params(params_of(config.transport, scid, None), false)?
+
+    client_with_params(config, scid, dcid, server_name, params.view())
+end client_connection
+
+// A client connection announcing `params` as they are; `client_connection` with the parameters
+// already written.
+private[quic] client_with_params(config: &sync Config, scid: ConnectionId, dcid: ConnectionId, server_name: string, params: []const u8) -> Result[&Connection, QuicError]
+    if usize(dcid.len) < MIN_INITIAL_DCID_LEN then return Err(QuicError(s"a client's first Destination Connection ID is at least 8 bytes, and this one is ${dcid.len}"))
+
+    val of = config.tls match
+        ClientTls(of) -> of
+        ServerTls(_) -> return Err(QuicError("a client connection needs a client configuration"))
+
+    val tls = quic_client(of, server_name, params) match
+        Ok(t) -> t
+        Err(e) -> return Err(QuicError(e.message))
+
+    val made = fresh(Side.Client, config, tls, scid, dcid, dcid, empty_cid())?
+
+    made.drive_tls() match
+        Ok(_) -> Ok(made)
+        Err(_) -> Err(QuicError(s"the TLS handshake could not begin: ${made.tls_failure}"))
+end client_with_params
+
+// A server connection for a client whose first Initial was sent to `odcid` from `peer_scid`,
+// receiving on `scid`. The Initial itself is then handed to `receive`.
+private[quic] server_connection(config: &sync Config, scid: ConnectionId, odcid: ConnectionId, peer_scid: ConnectionId) -> Result[&Connection, QuicError]
+    val params = encoded_params(params_of(config.transport, scid, Some(odcid)), true)?
+
+    server_with_params(config, scid, odcid, peer_scid, params.view())
+end server_connection
+
+// A server connection announcing `params` as they are.
+private[quic] server_with_params(config: &sync Config, scid: ConnectionId, odcid: ConnectionId, peer_scid: ConnectionId, params: []const u8) -> Result[&Connection, QuicError]
+    val of = config.tls match
+        ServerTls(of) -> of
+        ClientTls(_) -> return Err(QuicError("a server connection needs a server configuration"))
+
+    val tls = quic_server(of, params) match
+        Ok(t) -> t
+        Err(e) -> return Err(QuicError(e.message))
+
+    fresh(Side.Server, config, tls, scid, peer_scid, odcid, peer_scid)
+end server_with_params

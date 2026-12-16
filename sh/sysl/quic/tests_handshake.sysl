@@ -1,0 +1,589 @@
+module sh.sysl.quic
+@tests
+
+import sh.sysl.openssl.{Client, Server, Suite, client, server}
+import sysl.buf.{Buf, buf}
+
+// Whole handshakes between a client and a server connection over the simulator: Initial →
+// Handshake → 1-RTT for each suite, HANDSHAKE_DONE, key discard seen on the wire and by replay,
+// transport-parameter validation with each bad case closing the connection, and ALPN refusal as a
+// CONNECTION_CLOSE carrying the TLS alert.
+//
+// **The oracles are the other end and the wire.** A handshake that completes has had every CRYPTO
+// byte carried, reassembled and accepted by the other end's TLS; the packet types each datagram
+// carried are read from the headers in the clear.
+
+private certificate() -> string = raw"""
+    -----BEGIN CERTIFICATE-----
+    MIIBlTCCATugAwIBAgIUNnjUBn4q7ivoXFJz0saQZ08Pg5swCgYIKoZIzj0EAwIw
+    FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MDgyOTE3NTA0NVoYDzIxMjYwODA1
+    MTc1MDQ1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+    PQMBBwNCAARZbqWolNURbZ5e+9vJOe4TUurlpW+RHEs8akmv+IIIIA/rj97/iCuM
+    BhyvxVOtuyLYisY/u8tssfGB9Ae2cToOo2kwZzAdBgNVHQ4EFgQUVFT1Ath9z+UO
+    ZTtYvB+5kS4sWbowHwYDVR0jBBgwFoAUVFT1Ath9z+UOZTtYvB+5kS4sWbowDwYD
+    VR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwID
+    SAAwRQIgT5Z9B0gkwqI38hKMz4j6Qfz7soV1nIJDkQL2ybMM/v8CIQDL4P1sRuQe
+    l1AsfZSnSUHdcgf31iyWtYdG7TDjTT1SSQ==
+    -----END CERTIFICATE-----
+    """
+
+private key() -> string = raw"""
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBb9GvwtNPeyKbu1H
+    iKg570Z07OItc1S5qkEx3mMK0HGhRANCAARZbqWolNURbZ5e+9vJOe4TUurlpW+R
+    HEs8akmv+IIIIA/rj97/iCuMBhyvxVOtuyLYisY/u8tssfGB9Ae2cToO
+    -----END PRIVATE KEY-----
+    """
+
+// One-way delay of the simulated link: 10 ms.
+private val DELAY: u64 = 10_000
+
+// Long enough for any handshake here to settle.
+private val UNTIL: u64 = 10_000_000
+
+private client_tls(protocol: string) -> &sync Client
+    val cl = client().unwrap()
+
+    cl.trust(certificate().bytes).unwrap()
+    cl.offer([protocol]).unwrap()
+    cl
+end client_tls
+
+private server_tls(suite: Option[Suite]) -> &sync Server
+    val sv = server(certificate().bytes, key().bytes).unwrap()
+
+    sv.offer(["hq-interop"]).unwrap()
+
+    if suite is Some(s) then sv.suites([s]).unwrap()
+
+    sv
+end server_tls
+
+private static_key() -> [32]u8 = [7; 32]
+
+private client_cfg(protocol: string) -> &sync Config = client_config(client_tls(protocol), transport()).unwrap()
+
+private server_cfg(suite: Option[Suite]) -> &sync Config
+    val k = static_key()
+
+    server_config(server_tls(suite), transport(), k[..]).unwrap()
+end server_cfg
+
+private client_dcid() -> ConnectionId = cid_of(0xd0, 8)
+private client_scid() -> ConnectionId = cid_of(0xc1, 8)
+private server_cid() -> ConnectionId = cid_of(0x5e, 8)
+
+private new_client(cfg: &sync Config) -> &Connection = client_connection(cfg, client_scid(), client_dcid(), "localhost").unwrap()
+
+// Every event a connection has, oldest first.
+private events_of(c: &Connection) -> Buf[Event]
+    var out: Buf[Event] = buf()
+
+    loop
+        c.poll() match
+            Some(e) -> out.push(e)
+            None -> break
+    end loop
+
+    out
+end events_of
+
+// A run of the simulator with a fresh client and a server pinned to `suite`.
+private handshake(suite: Option[Suite]) -> Sim
+    var s = sim(new_client(client_cfg("hq-interop")), server_cfg(suite), DELAY)
+
+    s.run(UNTIL)
+    s
+end handshake
+
+private copy_of(b: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    out.extend(b)
+    out
+end copy_of
+
+// -- the handshake -------------------------------------------------------------------------------
+
+private handshake_with(suite: Suite)
+    var s = handshake(Some(suite))
+    val c = s.client
+    val v = s.srv()
+    val ce = events_of(c)
+    val se = events_of(v)
+
+    assert_eq(ce.len(), 2)
+    assert(ce[0] == Event.Connected && ce[1] == Event.HandshakeConfirmed, "the client is connected, then confirmed")
+    assert_eq(se.len(), 2)
+    assert(se[0] == Event.Connected && se[1] == Event.HandshakeConfirmed, "the server is connected, then confirmed")
+
+    assert(c.is_established() && v.is_established(), "both ends are established")
+    assert(c.tls.suite() == Some(suite) && v.tls.suite() == Some(suite), "the suite pinned is the one used")
+    assert(c.alpn() == Some("hq-interop") && v.alpn() == Some("hq-interop"), "ALPN settled")
+    assert(c.side() == Side.Client && v.side() == Side.Server, "the sides")
+
+    // Each end sends to the ID the other chose.
+    assert(c.remote_cid == server_cid(), "the client sends to the server's ID")
+    assert(v.remote_cid == client_scid(), "the server sends to the client's ID")
+
+    // Each end read the other's parameters, naming the IDs the packets used.
+    val cp = c.peer_params.unwrap()
+    val sp = v.peer_params.unwrap()
+
+    assert(cp.initial_scid == Some(server_cid()) && cp.original_dcid == Some(client_dcid()), "the server's parameters")
+    assert(sp.initial_scid == Some(client_scid()) && sp.original_dcid.is_none(), "the client's parameters")
+    assert_eq(cp.initial_max_data, u62(transport().initial_max_data))
+
+    // Initial and Handshake keys are gone at both ends; 1-RTT keys remain.
+    for conn in [c, v]
+        assert(conn.spaces[0].discarded && conn.spaces[1].discarded, "Initial and Handshake discarded")
+        assert(conn.spaces[2].can_send() && conn.spaces[2].can_receive(), "1-RTT keys in both directions")
+
+    // HANDSHAKE_DONE was acknowledged: the server has nothing ack-eliciting outstanding.
+    for p in v.spaces[2].sent.view()
+        assert(!p.ack_eliciting, s"packet ${p.pn} is still unacknowledged")
+
+    // Nothing was dropped on a lossless link.
+    assert_eq(c.dropped, 0)
+    assert_eq(v.dropped, 0)
+end handshake_with
+
+@test
+a_handshake_completes_in_the_simulator_with_aes_128_gcm() = handshake_with(Suite.Aes128GcmSha256)
+
+@test
+a_handshake_completes_in_the_simulator_with_aes_256_gcm() = handshake_with(Suite.Aes256GcmSha384)
+
+@test
+a_handshake_completes_in_the_simulator_with_chacha20_poly1305() = handshake_with(Suite.ChaCha20Poly1305Sha256)
+
+@test
+the_simulator_is_deterministic()
+    val a = handshake(None)
+    val b = handshake(None)
+
+    assert_eq(a.log.len(), b.log.len())
+
+    for i in 0..<a.log.len()
+        assert_eq(a.log[i].at, b.log[i].at)
+        assert_eq(a.log[i].bytes.len(), b.log[i].bytes.len())
+        assert_eq(a.log[i].carries, b.log[i].carries)
+
+@test
+the_handshake_takes_the_round_trips_the_protocol_needs()
+    val s = handshake(None)
+
+    // Client Initial; server Initial + Handshake; client Handshake (Finished); server 1-RTT
+    // (HANDSHAKE_DONE). The client is connected after one round trip and confirmed after two.
+    assert_eq(s.log[0].carries, CARRIES_INITIAL)
+    assert(s.log[0].from_client && s.log[0].at == 0, "the client speaks first")
+    assert(!s.log[1].from_client && s.log[1].at == DELAY, "the server answers when the Initial lands")
+    assert_eq(s.log[1].carries, CARRIES_INITIAL | CARRIES_HANDSHAKE)
+
+    var confirmed_at: Option[u64] = None
+
+    for d in s.log.view()
+        if !d.from_client && d.carries & CARRIES_ONE_RTT != 0 && confirmed_at.is_none() then confirmed_at = Some(d.at + DELAY)
+
+    assert(confirmed_at == Some(4 * DELAY), "HANDSHAKE_DONE reaches the client after two round trips")
+
+@test
+datagrams_carrying_initials_are_padded_to_1200_bytes()
+    val s = handshake(None)
+
+    for d in s.log.view()
+        assert(d.bytes.len() <= MAX_DATAGRAM, "no datagram over the path's size")
+
+        // Every client datagram with an Initial is padded; so is the server's first, whose Initial
+        // carries the ServerHello.
+        if d.from_client && d.carries & CARRIES_INITIAL != 0
+            assert(d.bytes.len() >= MIN_INITIAL_DATAGRAM, s"a client Initial datagram of ${d.bytes.len()} bytes")
+
+    assert(s.log[1].bytes.len() >= MIN_INITIAL_DATAGRAM, "the server's ack-eliciting Initial datagram is padded")
+
+// -- key discard ----------------------------------------------------------------------------------
+
+@test
+no_packet_of_a_discarded_space_is_sent()
+    val s = handshake(None)
+
+    // The client discards its Initial keys once it sends a Handshake packet.
+    var client_sent_handshake = false
+
+    for d in s.log.view()
+        if !d.from_client then continue
+
+        if client_sent_handshake then assert(d.carries & CARRIES_INITIAL == 0, s"a client Initial at ${d.at}, after its first Handshake packet")
+        if d.carries & CARRIES_HANDSHAKE != 0 then client_sent_handshake = true
+
+    assert(client_sent_handshake, "the client sent a Handshake packet")
+
+    // The server discards its Initial keys once it receives a Handshake packet, and its Handshake
+    // keys at completion: from its first 1-RTT packet on, it sends neither.
+    var handshake_lands: Option[u64] = None
+    var server_one_rtt = false
+
+    for d in s.log.view()
+        if d.from_client && d.carries & CARRIES_HANDSHAKE != 0 && handshake_lands.is_none() then handshake_lands = Some(d.at + DELAY)
+
+        if d.from_client then continue
+
+        if handshake_lands is Some(t)
+            if d.at >= t then assert(d.carries & CARRIES_INITIAL == 0, s"a server Initial at ${d.at}")
+
+        if d.carries & CARRIES_ONE_RTT != 0 then server_one_rtt = true
+        if server_one_rtt then assert(d.carries & (CARRIES_INITIAL | CARRIES_HANDSHAKE) == 0, s"a server long header at ${d.at}")
+
+    assert(server_one_rtt, "the server sent 1-RTT")
+
+    // Once the client is confirmed it sends only 1-RTT.
+    var done_lands: Option[u64] = None
+
+    for d in s.log.view()
+        if !d.from_client && d.carries & CARRIES_ONE_RTT != 0 && done_lands.is_none() then done_lands = Some(d.at + DELAY)
+
+    for d in s.log.view()
+        if d.from_client && d.at >= done_lands.unwrap()
+            assert_eq(d.carries, CARRIES_ONE_RTT)
+
+@test
+a_packet_of_a_discarded_space_is_dropped_unread()
+    var s = handshake(None)
+    val sent = s.log.len()
+
+    // The client's first Initial, replayed to the server after the handshake.
+    val v = s.srv()
+    val before = v.dropped
+
+    s.deliver(true, copy_of(s.log[0].bytes.view()))
+
+    assert_eq(v.dropped, before + 1)
+
+    // The server's Initial + Handshake datagram, replayed to the client: both packets dropped.
+    val c = s.client
+    val was = c.dropped
+
+    s.deliver(false, copy_of(s.log[1].bytes.view()))
+
+    assert_eq(c.dropped, was + 2)
+
+    // Neither end answers, and both stay established.
+    s.flush()
+
+    assert_eq(s.log.len(), sent)
+    assert(c.is_established() && v.is_established(), "still established")
+
+@test
+a_replayed_one_rtt_packet_is_a_duplicate()
+    var s = handshake(None)
+    var last: Option[usize] = None
+
+    for i in 0..<s.log.len()
+        if !s.log[i].from_client && s.log[i].carries == CARRIES_ONE_RTT then last = Some(i)
+
+    val c = s.client
+    val was = c.dropped
+
+    s.deliver(false, copy_of(s.log[last.unwrap()].bytes.view()))
+
+    assert_eq(c.dropped, was + 1)
+
+// -- frames a packet may not carry -----------------------------------------------------------------
+
+// Seals `payload` in a 1-RTT packet from one end of an established connection and delivers it to
+// the other.
+private inject(s: *Sim, from_client: bool, payload: []const u8)
+    val from = if from_client then s.client else s.srv()
+    var out = [u8(0); 1500]
+    var e = encoder(out[..<1200])
+    val pn = from.spaces[2].next_pn
+    val m = begin_short(&e, from.remote_cid, false, false, pn, 4).unwrap()
+
+    assert(e.put_bytes(payload), "the payload fits")
+    e.set_limit(1200 - PACKET_TAG_LEN)
+    from.spaces[2].write_keys.unwrap().seal(&e, m, pn).unwrap()
+    from.spaces[2].take_pn()
+    s.deliver(!from_client, copy_of(out[..<e.pos]))
+end inject
+
+// The `Closed` event a connection has, which it must have.
+private closed(c: &Connection) -> Close
+    for e in events_of(c).view()
+        if e is Closed(why) then return why
+
+    assert(false, "the connection did not close")
+    Close(false, false, 0, "", CloseKind.Error)
+end closed
+
+private closes_with(from_client: bool, payload: []const u8, code: u64)
+    var s = handshake(None)
+
+    events_of(s.client)
+    events_of(s.srv())
+
+    inject(&s, from_client, payload)
+    s.run(UNTIL)
+
+    val at = if from_client then s.srv() else s.client
+    val peer = if from_client then s.client else s.srv()
+    val mine = closed(at)
+    val theirs = closed(peer)
+
+    assert(!mine.by_peer && mine.code == code, s"closed with ${mine.code}, not ${code}")
+    assert(theirs.by_peer && theirs.code == code && !theirs.application, s"the peer heard ${theirs.code}")
+    assert(!at.is_established() && !peer.is_established(), "neither end is established")
+end closes_with
+
+@test
+handshake_done_from_a_client_is_a_protocol_violation() = closes_with(true, [u8(0x1e)][..], 0x0a)
+
+@test
+a_packet_with_no_frames_is_a_protocol_violation()
+    // With a four-byte packet number, the tag alone is the sample header protection needs.
+    closes_with(true, [u8(0)][..<0], 0x0a)
+
+@test
+an_ack_of_a_packet_never_sent_is_a_protocol_violation()
+    // ACK: largest 1000, delay 0, no extra ranges, first range 0.
+    closes_with(true, [u8(0x02), 0x43, 0xe8, 0x00, 0x00, 0x00][..], 0x0a)
+
+@test
+a_malformed_frame_is_a_frame_encoding_error()
+    // A STREAM frame whose length runs past the packet.
+    closes_with(false, [u8(0x0a), 0x00, 0x10, 0x61][..], 0x07)
+
+@test
+the_frames_each_packet_type_may_carry()
+    val crypto = Frame.Crypto(0, [u8(1)][..])
+
+    assert(permitted(Initial, crypto) && permitted(Handshake, crypto) && permitted(OneRtt, crypto), "CRYPTO outside 0-RTT")
+    assert(!permitted(ZeroRtt, crypto), "no CRYPTO in 0-RTT")
+    assert(permitted(Initial, Frame.Ping) && permitted(Initial, Frame.Padding(3)), "PING and PADDING anywhere")
+    assert(permitted(Handshake, Frame.ConnectionClose(1, 0, [u8(0)][..<0])), "a transport CONNECTION_CLOSE in Handshake")
+    assert(!permitted(Initial, Frame.ApplicationClose(1, [u8(0)][..<0])), "no application CONNECTION_CLOSE in Initial")
+    assert(!permitted(Initial, Frame.HandshakeDone) && !permitted(Handshake, Frame.HandshakeDone), "HANDSHAKE_DONE is 1-RTT only")
+    assert(!permitted(Handshake, Frame.Stream(0, 0, [u8(0)][..<0], false)), "no STREAM in Handshake")
+    assert(permitted(OneRtt, Frame.HandshakeDone) && permitted(ZeroRtt, Frame.Ping), "1-RTT carries everything; 0-RTT PING")
+    assert(!permitted(ZeroRtt, Frame.Ack(AckFrame(0, 0, 0, 0, [u8(0)][..<0], None))), "no ACK in 0-RTT")
+
+// -- ALPN ------------------------------------------------------------------------------------------
+
+@test
+no_common_application_protocol_closes_with_the_tls_alert()
+    var s = sim(new_client(client_cfg("h3")), server_cfg(None), DELAY)
+
+    s.run(UNTIL)
+
+    // no_application_protocol (120), as CRYPTO_ERROR 0x100 + 120 (RFC 9001 §4.8).
+    val mine = closed(s.srv())
+    val theirs = closed(s.client)
+
+    assert(!mine.by_peer && mine.code == 0x178 && !mine.application, s"the server closed with ${mine.code}")
+    assert(theirs.by_peer && theirs.code == 0x178 && !theirs.application, s"the client heard ${theirs.code}")
+    assert(!s.client.is_established() && !s.srv().is_established(), "nothing is established")
+    assert(s.client.alpn().is_none(), "no protocol was chosen")
+
+    // The close went out once, in an Initial, and nothing followed it.
+    assert_eq(s.log.len(), 2)
+    assert_eq(s.log[1].carries, CARRIES_INITIAL)
+
+@test
+a_certificate_for_another_host_closes_with_bad_certificate()
+    val c = client_connection(client_cfg("hq-interop"), client_scid(), client_dcid(), "elsewhere.example").unwrap()
+    var s = sim(c, server_cfg(None), DELAY)
+
+    s.run(UNTIL)
+
+    // bad_certificate (42), from the client this time.
+    val mine = closed(s.client)
+    val theirs = closed(s.srv())
+
+    assert(!mine.by_peer && mine.code == 0x100 + 42, s"the client closed with ${mine.code}")
+    assert(theirs.by_peer && theirs.code == 0x100 + 42, s"the server heard ${theirs.code}")
+
+// -- transport parameters ----------------------------------------------------------------------
+
+private written(p: TransportParams, from_server: bool) -> Buf[u8]
+    var scratch = [u8(0); 512]
+    var e = encoder(scratch[..])
+
+    assert(put_params(&e, p, from_server), "the parameters write")
+    copy_of(e.written())
+end written
+
+private server_params() -> TransportParams = params_of(transport(), server_cid(), Some(client_dcid()))
+private client_params() -> TransportParams = params_of(transport(), client_scid(), None)
+
+// A handshake whose server announces `params`; answers how each end closed, client first.
+private with_server_params(params: Buf[u8]) -> (Option[Close], Option[Close])
+    var s = sim(new_client(client_cfg("hq-interop")), server_cfg(None), DELAY)
+
+    s.server_params = Some(params)
+    s.run(UNTIL)
+    (first_close(s.client), first_close(s.srv()))
+end with_server_params
+
+private with_client_params(params: Buf[u8]) -> (Option[Close], Option[Close])
+    val c = client_with_params(client_cfg("hq-interop"), client_scid(), client_dcid(), "localhost", params.view()).unwrap()
+    var s = sim(c, server_cfg(None), DELAY)
+
+    s.run(UNTIL)
+    (first_close(s.client), first_close(s.srv()))
+end with_client_params
+
+private first_close(c: &Connection) -> Option[Close]
+    for e in events_of(c).view()
+        if e is Closed(why) then return Some(why)
+
+    None
+end first_close
+
+// The end that read the parameters closes with TRANSPORT_PARAMETER_ERROR, and the other hears it.
+private refused(ends: (Option[Close], Option[Close]), by_client: bool)
+    val (c, s) = ends
+    val (mine, theirs) = if by_client then (c, s) else (s, c)
+
+    mine match
+        Some(m) -> assert(!m.by_peer && m.code == 0x08, s"closed with ${m.code}")
+        None -> assert(false, "the end reading the parameters did not close")
+
+    theirs match
+        Some(t) -> assert(t.by_peer && t.code == 0x08, s"the peer heard ${t.code}")
+        None -> assert(false, "the peer did not hear the close")
+end refused
+
+@test
+parameters_written_by_hand_as_the_connection_would_still_handshake()
+    // The control for every case below: the same path, with nothing changed, succeeds.
+    val (c1, s1) = with_server_params(written(server_params(), true))
+    val (c2, s2) = with_client_params(written(client_params(), false))
+
+    assert(c1.is_none() && s1.is_none() && c2.is_none() && s2.is_none(), "nothing closed")
+
+@test
+a_server_naming_another_original_dcid_is_refused()
+    var p = server_params()
+
+    p.original_dcid = Some(cid_of(0xee, 8))
+    refused(with_server_params(written(p, true)), true)
+
+@test
+a_server_naming_no_original_dcid_is_refused()
+    var p = server_params()
+
+    p.original_dcid = None
+    refused(with_server_params(written(p, true)), true)
+
+@test
+a_server_naming_another_initial_scid_is_refused()
+    var p = server_params()
+
+    p.initial_scid = Some(cid_of(0xee, 8))
+    refused(with_server_params(written(p, true)), true)
+
+@test
+a_server_naming_no_initial_scid_is_refused()
+    var p = server_params()
+
+    p.initial_scid = None
+    refused(with_server_params(written(p, true)), true)
+
+@test
+a_retry_scid_without_a_retry_is_refused()
+    var p = server_params()
+
+    p.retry_scid = Some(server_cid())
+    refused(with_server_params(written(p, true)), true)
+
+@test
+a_client_naming_another_initial_scid_is_refused()
+    var p = client_params()
+
+    p.initial_scid = Some(cid_of(0xee, 8))
+    refused(with_client_params(written(p, false)), false)
+
+@test
+a_client_sending_a_server_only_parameter_is_refused()
+    var p = client_params()
+
+    // Written as a server would, since `put_params` will not write it from a client.
+    p.original_dcid = Some(client_dcid())
+    refused(with_client_params(written(p, true)), false)
+
+@test
+a_client_parameter_out_of_range_is_refused()
+    var t = transport()
+
+    // Left out at its default, then sent by hand as 1199, below the 1200 floor.
+    t.max_udp_payload_size = 65527
+
+    var b = written(params_of(t, client_scid(), None), false)
+
+    b.extend([u8(0x03), 0x02, 0x44, 0xaf][..])
+    refused(with_client_params(b), false)
+
+@test
+a_client_parameter_sent_twice_is_refused()
+    var b = written(client_params(), false)
+
+    // max_idle_timeout again, which the defaults already sent.
+    b.extend([u8(0x01), 0x01, 0x05][..])
+    refused(with_client_params(b), false)
+
+// -- configuration -------------------------------------------------------------------------------
+
+@test
+a_configuration_with_values_the_parameters_cannot_carry_is_refused()
+    var t = transport()
+
+    t.initial_max_data = u64(1) << 62
+    assert(client_config(client_tls("hq-interop"), t).is_err(), "2^62")
+
+    t = transport()
+    t.ack_delay_exponent = 21
+    assert(client_config(client_tls("hq-interop"), t).is_err(), "an exponent of 21")
+
+    t = transport()
+    t.max_udp_payload_size = 1199
+    assert(client_config(client_tls("hq-interop"), t).is_err(), "a payload size of 1199")
+
+    t = transport()
+    t.active_connection_id_limit = 1
+    assert(client_config(client_tls("hq-interop"), t).is_err(), "a CID limit of 1")
+
+    t = transport()
+    t.ack_delay_exponent = 20
+    t.max_udp_payload_size = 1200
+    t.active_connection_id_limit = 2
+    assert(client_config(client_tls("hq-interop"), t).is_ok(), "each rule at its edge is allowed")
+
+@test
+a_static_key_must_be_32_bytes()
+    val short = [u8(1); 31]
+    val long = [u8(1); 33]
+
+    assert(server_config(server_tls(None), transport(), short[..]).is_err(), "31 bytes")
+    assert(server_config(server_tls(None), transport(), long[..]).is_err(), "33 bytes")
+
+@test
+a_client_needs_an_eight_byte_dcid_and_a_client_configuration()
+    assert(client_connection(client_cfg("hq-interop"), client_scid(), cid_of(1, 7), "localhost").is_err(), "a 7-byte DCID")
+    assert(client_connection(client_cfg("hq-interop"), client_scid(), cid_of(1, 20), "localhost").is_ok(), "a 20-byte DCID")
+    assert(client_connection(server_cfg(None), client_scid(), client_dcid(), "localhost").is_err(), "a server configuration")
+    assert(server_connection(client_cfg("hq-interop"), server_cid(), client_dcid(), client_scid()).is_err(), "a client configuration")
+
+@test
+a_fresh_client_has_its_client_hello_queued_and_nothing_else()
+    val c = new_client(client_cfg("hq-interop"))
+    var out = [u8(0); 1500]
+
+    assert(c.spaces[0].crypto_send.has_unsent(), "the ClientHello is queued")
+    assert(c.deadline().is_none(), "nothing is timed")
+    assert(c.transmit(0, out[..<1199]).is_none(), "a buffer under 1200 bytes is refused")
+
+    val n = c.transmit(0, out[..]).unwrap()
+
+    assert_eq(n, MIN_INITIAL_DATAGRAM)
+    assert(c.transmit(0, out[..]).is_none(), "one datagram, then nothing")
+    assert(!c.spaces[0].crypto_send.has_unsent(), "the ClientHello went")
+    assert_eq(c.spaces[0].sent.len(), 1)

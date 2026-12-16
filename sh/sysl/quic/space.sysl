@@ -1,0 +1,280 @@
+module sh.sysl.quic
+
+import sysl.buf.{Buf, buf}
+
+// Packet-number spaces (RFC 9000 §12.3): each of Initial, Handshake and application data numbers its
+// packets from 0, acknowledges what it received in its own ACK frames, and is protected by its own
+// keys, which are discarded once the handshake has moved past them (RFC 9001 §4.9).
+//
+// **What a space remembers of what it sent is records, not bytes** (`Sent`): a lost packet's CRYPTO
+// range is put back into the CRYPTO stream's unsent set and a flag is raised again, so retransmission
+// sends fresh frames (RFC 9000 §13.3). Every packet sent stays in `sent` until an ACK covers it; loss
+// detection and the probe timeout (RFC 9002) are what read the rest of that list.
+
+// One of the three packet-number spaces. 0-RTT and 1-RTT packets share `Data`.
+enum SpaceId derives Eq, Display
+    Initial
+    Handshake
+    Data
+end SpaceId
+
+// The index of a space in a connection's three.
+space_index(id: SpaceId) -> usize =
+    id match
+        Initial -> 0
+        Handshake -> 1
+        Data -> 2
+
+// The space a protected packet type is numbered in; `None` for a Retry, a Version Negotiation or an
+// unsupported version, which carry no packet number.
+space_of_packet(kind: PacketType) -> Option[SpaceId] =
+    kind match
+        Initial -> Some(SpaceId.Initial)
+        Handshake -> Some(SpaceId.Handshake)
+        ZeroRtt | OneRtt -> Some(SpaceId.Data)
+        _ -> None
+
+// What a sent packet carried that matters if it is lost or acknowledged.
+enum Sent derives Eq, Display
+    // `len` bytes of the space's CRYPTO stream from `offset`.
+    CryptoData(offset: u62, len: u32)
+    HandshakeDone
+    // An ACK frame whose largest packet number was `largest`: once the peer has it, nothing at or
+    // below that needs reporting again (RFC 9000 §13.2.4).
+    Ack(largest: u62)
+end Sent
+
+// One packet this end sent and the peer has not yet acknowledged.
+struct SentPacket
+    pn: u62
+    time: u64
+    size: u32
+    ack_eliciting: bool
+    frames: Buf[Sent]
+
+// How many ranges of received packet numbers a space keeps for its ACK frames; older ones are
+// forgotten first, and a packet below them is treated as a duplicate.
+val ACK_RANGES: usize = 32
+
+// Ack-eliciting packets received in the application space before an ACK is sent at once rather
+// than after `max_ack_delay` (RFC 9000 §13.2.2).
+val ACK_ELICITING_THRESHOLD: u32 = 2
+
+// One packet-number space: numbering, acknowledgement in both directions, its CRYPTO stream and its
+// keys.
+struct PacketSpace
+    id: SpaceId
+    // The number the next packet sent gets.
+    next_pn: u62
+    // The largest packet number the peer has acknowledged.
+    largest_acked: Option[u62]
+    // Packets sent and not yet acknowledged, in packet-number order.
+    sent: Buf[SentPacket]
+
+    // Packet numbers received, for ACK frames.
+    received: RangeSet
+    // The largest packet number received, and when it arrived (for the ACK Delay field).
+    largest_received: Option[u62]
+    largest_received_time: u64
+    // Packets at or below this have been acknowledged and that acknowledgement acknowledged; one
+    // arriving again is a duplicate.
+    ack_floor: Option[u62]
+    // An ACK frame is owed for packets received since the last one sent.
+    ack_pending: bool
+    // Ack-eliciting packets received since the last ACK frame was sent.
+    ack_eliciting_unacked: u32
+    // When the owed ACK frame must be sent at the latest.
+    ack_deadline: Option[u64]
+
+    crypto_send: CryptoSend
+    crypto_recv: CryptoRecv
+
+    read_keys: Option[&PacketKeys]
+    write_keys: Option[&PacketKeys]
+    // Keys gone for good (RFC 9001 §4.9): nothing is sent or accepted in this space again.
+    discarded: bool
+
+    // Whether a packet in this space may be sent now.
+    can_send(self) -> bool = !self.discarded && self.write_keys.is_some()
+
+    // Whether a packet in this space may be opened now.
+    can_receive(self) -> bool = !self.discarded && self.read_keys.is_some()
+
+    // Whether packet `pn` was already received (or is too old to tell, and is treated as though it
+    // were). A duplicate is dropped without its frames being processed (RFC 9000 §12.3).
+    is_duplicate(self, pn: u62) -> bool
+        if self.ack_floor is Some(f)
+            if pn <= f then return true
+
+        self.received.contains(pn)
+    end is_duplicate
+
+    // Records packet `pn`, received at `now`, for acknowledgement. An ack-eliciting packet makes an
+    // ACK frame due: at once in the Initial and Handshake spaces (RFC 9000 §13.2.1), and in the
+    // application space at once when it arrived out of order or `ACK_ELICITING_THRESHOLD` are
+    // waiting, otherwise within `max_ack_delay` microseconds (§13.2.2).
+    on_received(*self, pn: u62, ack_eliciting: bool, now: u64, max_ack_delay: u64)
+        if self.discarded then return
+
+        val out_of_order =
+            self.largest_received match
+                Some(l) -> pn < l || pn > l + 1
+                None -> pn != 0
+
+        self.received.insert_one(pn)
+
+        val newest =
+            self.largest_received match
+                Some(l) -> pn > l
+                None -> true
+
+        if newest
+            self.largest_received = Some(pn)
+            self.largest_received_time = now
+
+        if !ack_eliciting then return
+
+        self.ack_pending = true
+        self.ack_eliciting_unacked += 1
+
+        val at_once = self.id != SpaceId.Data || out_of_order || self.ack_eliciting_unacked >= ACK_ELICITING_THRESHOLD
+        val due = if at_once then now else now + max_ack_delay
+
+        self.ack_deadline = Some(sooner(self.ack_deadline, due))
+    end on_received
+
+    // Whether an ACK frame must go out by `now`.
+    ack_due(self, now: u64) -> bool
+        if !self.ack_pending then return false
+
+        self.ack_deadline match
+            Some(d) -> d <= now
+            None -> false
+    end ack_due
+
+    // Writes the ACK frame owed, with the time since the largest packet arrived in units of
+    // 2^`exponent` microseconds (RFC 9000 §19.3), and records it for `frames`. `false`, and nothing
+    // written, when there is nothing to acknowledge or no room.
+    put_ack_frame(*self, e: *Encoder, now: u64, exponent: u64, frames: *Buf[Sent]) -> bool
+        val largest = self.received.max() match
+            Some(l) -> l
+            None -> return false
+
+        val waited = if now > self.largest_received_time then now - self.largest_received_time else 0
+
+        if !put_ack(e, self.received, u62(waited >> exponent), None) then return false
+
+        frames.push(Sent.Ack(largest))
+        self.ack_pending = false
+        self.ack_eliciting_unacked = 0
+        self.ack_deadline = None
+        true
+    end put_ack_frame
+
+    // The number for the next packet sent, which is taken.
+    take_pn(*self) -> u62
+        val pn = self.next_pn
+
+        self.next_pn += 1
+        pn
+    end take_pn
+
+    // Records a packet as sent.
+    on_sent(*self, p: SentPacket) = self.sent.push(p)
+
+    // Takes in an ACK frame the peer sent in this space: every packet it covers is no longer
+    // outstanding. Acknowledging a packet never sent is PROTOCOL_VIOLATION (RFC 9000 §13.1).
+    on_ack(*self, ack: AckFrame) -> Result[unit, TransportError]
+        if ack.largest >= self.next_pn then return Err(ProtocolViolation)
+
+        self.largest_acked = Some(larger(self.largest_acked, ack.largest))
+
+        var ranges = ack.ranges()
+
+        loop
+            val r = ranges.next() match
+                Some(r) -> r
+                None -> break
+
+            self.acked(r.lo, r.hi)
+        end loop
+
+        Ok(())
+    end on_ack
+
+    // Removes the sent packets numbered `lo` through `hi` and acts on what they carried.
+    private acked(*self, lo: u62, hi: u62)
+        var i: usize = 0
+
+        while i < self.sent.len()
+            val pn = self.sent[i].pn
+
+            if pn < lo
+                i += 1
+                continue
+
+            if pn > hi then break
+
+            val p = self.sent.remove(i)
+
+            for f in p.frames.view()
+                if f is Ack(largest) then self.forget_below(largest)
+        end while
+    end acked
+
+    // The peer has an ACK frame reaching `largest`: packet numbers below it need not be reported
+    // again, and a packet at or below the floor is a duplicate from now on.
+    private forget_below(*self, largest: u62)
+        if largest == 0 then return
+
+        self.received.remove(0, largest - 1)
+
+        self.ack_floor = Some(larger(self.ack_floor, largest - 1))
+    end forget_below
+
+    // Discards the space's keys and state for good (RFC 9001 §4.9): nothing it sent is outstanding
+    // any longer, nothing is owed to the peer, and nothing more is sent or accepted in it.
+    discard(*self)
+        self.read_keys = None
+        self.write_keys = None
+        self.discarded = true
+        self.sent.clear()
+        self.ack_pending = false
+        self.ack_eliciting_unacked = 0
+        self.ack_deadline = None
+        self.crypto_send.clear()
+        self.crypto_recv.clear()
+    end discard
+end PacketSpace
+
+// The earlier of a time that may be unset and one that is.
+sooner(a: Option[u64], b: u64) -> u64 =
+    a match
+        Some(x) -> if x < b then x else b
+        None -> b
+
+// The larger of a packet number that may be unset and one that is.
+larger(a: Option[u62], b: u62) -> u62 =
+    a match
+        Some(x) -> if x > b then x else b
+        None -> b
+
+// A fresh space, with no keys yet.
+packet_space(id: SpaceId) -> PacketSpace =
+    PacketSpace(
+        id = id,
+        next_pn = 0,
+        largest_acked = None,
+        sent = buf(),
+        received = range_set(ACK_RANGES),
+        largest_received = None,
+        largest_received_time = 0,
+        ack_floor = None,
+        ack_pending = false,
+        ack_eliciting_unacked = 0,
+        ack_deadline = None,
+        crypto_send = crypto_send(),
+        crypto_recv = crypto_recv(),
+        read_keys = None,
+        write_keys = None,
+        discarded = false)

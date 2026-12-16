@@ -339,23 +339,25 @@ a_retrying_server_completes_the_handshake_after_one_retry()
     assert_eq(n.server.open_connections(), 1)
 end a_retrying_server_completes_the_handshake_after_one_retry
 
-// The Retry a retrying server answers client endpoint `ep`'s first datagram with, and the server.
-private first_retry(n: *Net) -> Buf[u8]
-    val first = sent_by(n.client, 0)
+// The Retry a retrying server answers the client endpoint's first datagram with.
+private first_retry(n: *Net) -> Buf[u8] = retry_for(n, sent_by(n.client, 0))
 
+// The Retry a retrying server answers the client's datagram `first` with.
+private retry_for(n: *Net, first: Buf[u8]) -> Buf[u8]
     n.server.receive(0, CLIENT_ADDR.bytes, Ecn.NotEct, first.view())
 
     val retry = sent_by(n.server, 0)
 
     assert(kind_of(retry.view()) == Retry, "a Retry")
     retry
-end first_retry
+end retry_for
 
 @test
 a_retry_with_a_bad_tag_or_a_second_retry_is_ignored()
     var n = net(client_cfg("hq-interop"), retrying(server_cfg(None), RetryPolicy.Always))
     val c = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
-    val retry = first_retry(&n)
+    val first = sent_by(n.client, 0)
+    val retry = retry_for(&n, first)
     var bad = copy_of(retry.view())
 
     bad[bad.len() - 1] ^= 1
@@ -370,8 +372,9 @@ a_retry_with_a_bad_tag_or_a_second_retry_is_ignored()
     assert(drain(n.client, 1) > 0, "the Initial goes again")
 
     // A second Retry, which the server makes for the same first Initial, is not taken.
-    val again = first_retry(&n)
+    val again = retry_for(&n, first)
 
+    assert(again.view() != retry.view(), "the second Retry names another ID")
     n.client.receive(2, SERVER_ADDR.bytes, Ecn.NotEct, again.view())
     assert(c.retry_scid == taken, "only one Retry is taken")
 end a_retry_with_a_bad_tag_or_a_second_retry_is_ignored
@@ -417,13 +420,18 @@ end a_retry_token_past_its_lifetime_is_refused
 under_load_retries_only_once_the_handshakes_reach_the_limit()
     var n = net(client_cfg("hq-interop"), retrying(server_cfg(None), RetryPolicy.UnderLoad(1)))
 
+    // A ClientHello with a post-quantum key share takes two datagrams: the first connection's
+    // whole flight goes before the second connection's first datagram is taken.
     n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
 
     val a = sent_by(n.client, 0)
 
+    drain(n.client, 0)
     n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
 
     val b = sent_by(n.client, 0)
+
+    assert(a[5] == 8 && b[5] == 8 && a[6..<14] != b[6..<14], "two connections, two Destination IDs")
 
     n.server.receive(0, CLIENT_ADDR.bytes, Ecn.NotEct, a.view())
     assert_eq(n.server.open_connections(), 1)
@@ -604,12 +612,63 @@ the_idle_timeout_is_at_least_three_probe_timeouts()
 
     t.max_idle_timeout_ms = 1
 
-    var (n, c) = connected(client_with(t), server_cfg(None))
-    val start = n.now
-    val at = done_at(&n, c, 120_000_000)
+    var n = net(client_with(t), server_cfg(None))
+    val c = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
 
-    assert(at - start >= 3 * c.pto_period(), "never sooner than three probe timeouts")
+    // A 1 ms timeout is raised to three probe timeouts (RFC 9000 §10.1), so the handshake, one
+    // 20 ms round trip, survives it.
+    while !c.is_established()
+        assert(n.step(SETTLE), "the handshake completed")
+
+    val v = n.server.accept().unwrap()
+    var at: Option[u64] = None
+    var vat: Option[u64] = None
+
+    while at.is_none() || vat.is_none()
+        // A step first acts on the deadlines due at the time the step before moved to.
+        val was = n.now
+        val more = n.step(SETTLE)
+
+        if at.is_none() && c.is_done() then at = Some(was)
+        if vat.is_none() && v.is_done() then vat = Some(was)
+
+        assert(more || (at.is_some() && vat.is_some()), "both ends time out")
+
+    assert(closed(c).kind == CloseKind.IdleTimeout, "the client timed out")
+    assert(3 * c.pto_period() > 1000, "three probe timeouts are longer than the 1 ms asked for")
+    assert_eq(at.unwrap(), c.idle_since + 3 * c.pto_period())
+
+    // The server, whose own timeout is 30 s, takes the client's 1 ms and raises it the same way.
+    assert(closed(v).kind == CloseKind.IdleTimeout, "the server timed out")
+    assert_eq(vat.unwrap(), v.idle_since + 3 * v.pto_period())
 end the_idle_timeout_is_at_least_three_probe_timeouts
+
+@test
+before_an_rtt_sample_a_short_idle_timeout_lasts_three_initial_probe_timeouts()
+    var t = transport()
+
+    t.max_idle_timeout_ms = 1
+
+    var n = net(client_with(t), server_cfg(None))
+    val c = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    // Nothing reaches a server; the client probes until its idle timeout ends it.
+    loop
+        drain(n.client, n.now)
+
+        val at = n.client.deadline() match
+            Some(d) -> d
+            None -> break
+
+        n.now = at
+        n.client.timeout(at)
+    end loop
+
+    // With no RTT sample a probe timeout is 333 + 4 × 166.5 ms, plus the default 25 ms max_ack_delay:
+    // 1.024 s, three of them 3.072 s, counted from the first packet at 0.
+    assert(closed(c).kind == CloseKind.IdleTimeout, "the client timed out")
+    assert_eq(n.now, 3_072_000)
+end before_an_rtt_sample_a_short_idle_timeout_lasts_three_initial_probe_timeouts
 
 @test
 with_no_idle_timeout_on_either_end_a_quiet_connection_stays()
@@ -732,6 +791,7 @@ a_datagram_is_delivered_as_an_event()
     val v = n.server.accept().unwrap()
 
     events_of(v)
+    events_of(c)
     c.send_datagram("hello".bytes).unwrap()
     v.send_datagram("there".bytes).unwrap()
     n.run(n.now + SETTLE)

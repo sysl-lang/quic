@@ -18,7 +18,20 @@ private val DELAY: u64 = 10_000
 // Long enough for a handshake through heavy loss to settle, backoff included.
 private val UNTIL: u64 = 120_000_000
 
-private client_sim(up: Link, down: Link, seed: u64) -> Sim = lossy_sim(new_client(client_cfg("hq-interop")), server_cfg(None), DELAY, up, down, seed)
+// A transport with no idle timeout: a run lasts `UNTIL`, far past the 30 s a quiet connection
+// would live after its handshake (RFC 9000 §10.1), and what is checked is the state the handshake
+// left.
+private quiet() -> Transport
+    var t = transport()
+
+    t.max_idle_timeout_ms = 0
+    t
+
+private client_sim(up: Link, down: Link, seed: u64) -> Sim
+    val k = static_key()
+    val client = new_client(client_config(client_tls("hq-interop"), quiet()).unwrap())
+
+    lossy_sim(client, server_config(server_tls(None), quiet(), k[..]).unwrap(), DELAY, up, down, seed)
 
 private lossless() -> Sim
     var s = client_sim(perfect_link(), perfect_link(), 1)

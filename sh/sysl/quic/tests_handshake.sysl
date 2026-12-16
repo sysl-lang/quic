@@ -518,7 +518,9 @@ a_fresh_client_has_its_client_hello_queued_and_nothing_else()
     var out = [u8(0); 1500]
 
     assert(c.spaces[0].crypto_send.has_unsent(), "the ClientHello is queued")
-    assert(c.deadline().is_none(), "nothing is timed")
+    // Only the idle timeout runs: this end's own 30 s, the peer's not yet known (RFC 9000 §10.1).
+    assert(c.recovery.timer.is_none(), "no loss-detection timer")
+    assert(c.deadline() == Some(30_000_000), "only the idle timeout is timed")
     assert(c.transmit(0, out[..<1199]).is_none(), "a buffer under 1200 bytes is refused")
 
     // A ClientHello carrying a hybrid post-quantum key share is over 1200 bytes, so it may take

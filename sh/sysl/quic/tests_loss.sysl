@@ -75,8 +75,16 @@ a_probe_carries_the_whole_client_hello_again()
     var first = 0
     var probes = 0
 
+    // Only the client sends; everything after its first flight goes at the one probe timeout,
+    // 999 ms with no RTT sample (RFC 9002 §6.2.2).
     for d in s.log.view()
-        if d.at == 0 then first += 1 else probes += 1
+        assert(d.from_client, "only the client sends")
+
+        if d.at == 0
+            first += 1
+        else
+            assert_eq(d.at, 999_000)
+            probes += 1
 
     // Two probes, or the ClientHello's datagrams again if it takes more (RFC 9002 §6.2.4).
     assert(probes >= 2 && probes >= first, s"$first datagrams, then $probes probes")
@@ -111,6 +119,7 @@ the_handshake_completes_with_any_two_consecutive_datagrams_lost()
         s.drop.push(k + 1)
         s.run(UNTIL)
 
+        assert(s.log[k].lost && s.log[k + 1].lost, s"datagrams $k and ${k + 1} were lost")
         assert_complete(s, s"datagrams $k and ${k + 1} lost")
     end for
 
@@ -290,6 +299,27 @@ a_server_short_of_a_full_datagram_still_acknowledges()
     // The ACK is not ack-eliciting and not padded, so it is not in flight.
     for p in v.spaces[0].sent.view()
         assert(!p.ack_eliciting && !p.in_flight, "only an ACK went")
+
+    assert(v.transmit(0, out[..]).is_none(), "and nothing else goes")
+
+@test
+a_server_short_of_a_full_datagram_holds_its_probe_back()
+    // A probe is ack-eliciting, and a server's ack-eliciting Initial must fill a 1200-byte datagram
+    // (RFC 9000 §14.1), which 500 bytes of budget cannot: only the ACK goes, and the probe waits.
+    val s = server_with_budget(500)
+    val v = s.srv()
+    var out = [u8(0); 1500]
+
+    v.probes[0] = 1
+
+    val n = v.transmit(0, out[..]).unwrap()
+
+    assert(n <= 500, s"a datagram of $n bytes within a budget of 500")
+    assert(v.spaces[0].crypto_send.has_unsent(), "the ServerHello waits")
+    assert_eq(v.probes[0], 1)
+
+    for p in v.spaces[0].sent.view()
+        assert(!p.ack_eliciting, "no probe went")
 
     assert(v.transmit(0, out[..]).is_none(), "and nothing else goes")
 

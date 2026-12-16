@@ -128,7 +128,8 @@ the_loss_delay_is_nine_eighths_of_the_larger_rtt_with_a_floor()
 
     r.latest = 500
     r.smoothed = 500
-    assert_eq(r.loss_delay(), GRANULARITY)
+    // 9/8 × 0.5 ms is under kGranularity, 1 ms.
+    assert_eq(r.loss_delay(), 1000)
 
 @test
 the_persistent_congestion_duration_is_three_probe_timeouts()

@@ -804,6 +804,33 @@ receiving_alone_restarts_the_idle_timeout()
 end receiving_alone_restarts_the_idle_timeout
 
 @test
+a_received_packet_moves_the_idle_deadline_though_the_receiver_sends_nothing_eliciting()
+    var t = transport()
+
+    t.max_idle_timeout_ms = 5_000
+
+    val k = static_key()
+    var (n, c) = connected(client_with(t), server_config(server_tls(None), t, k[..]).unwrap())
+    val v = n.server.accept().unwrap()
+    val id = v.open_bidi().unwrap()
+
+    // The server writes every 3 s. The client only acknowledges, which elicits nothing, so the
+    // client's idle deadline can move only because it received (RFC 9000 §10.1).
+    var last = c.idle_deadline().unwrap()
+
+    for _ in 0..<4
+        n.run(n.now + 3_000_000)
+        v.write(id, "ping".bytes, false).unwrap()
+        n.run(n.now + 100_000)
+
+        val d = c.idle_deadline().unwrap()
+
+        assert(d > last, "the client's deadline moved on receiving")
+        last = d
+    end for
+end a_received_packet_moves_the_idle_deadline_though_the_receiver_sends_nothing_eliciting
+
+@test
 sending_into_silence_restarts_the_idle_timeout_once()
     var t = transport()
 

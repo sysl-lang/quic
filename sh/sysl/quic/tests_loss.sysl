@@ -160,32 +160,85 @@ losses_are_detected_and_counted_under_random_loss()
 
 // -- packets before their keys (RFC 9001 §5.7) ----------------------------------------------------
 
-@test
-a_handshake_packet_ahead_of_the_server_hello_is_held_and_used()
-    val base = lossless()
-    val first = first_from_server(base.log.view())
+// The server's datagrams in `s`'s log.
+private server_datagrams(s: Sim) -> Buf[usize]
+    var out: Buf[usize] = buf()
 
-    // The server's first datagram carries the ServerHello; another of its first flight carries a
-    // Handshake packet. Held back 5 ms, the first arrives after the Handshake packet.
+    for i in 0..<s.log.len()
+        if !s.log[i].from_client then out.push(i)
+
+    out
+end server_datagrams
+
+// The lossless run, after checking that the server's first datagram (the ServerHello's) has a
+// Handshake packet sent after it in the same flight, so holding the first back reorders the two.
+private first_flight_reorderable(base: Sim) -> usize
+    val first = first_from_server(base.log.view())
     var flight = false
 
     for i in first + 1..<base.log.len()
         if !base.log[i].from_client && base.log[i].at == base.log[first].at && base.log[i].carries & CARRIES_HANDSHAKE != 0 then flight = true
 
     assert(flight, "the server's first flight has a Handshake packet after the ServerHello's datagram")
+    first
+end first_flight_reorderable
 
+@test
+a_handshake_packet_ahead_of_the_server_hello_is_held_and_used()
+    val base = lossless()
+    val first = first_flight_reorderable(base)
+
+    // Held back 2 ms, the ServerHello arrives after the Handshake packet but inside the time
+    // threshold, 9/8 of the 20 ms RTT (RFC 9002 §6.1.2): a reordering, not a loss.
+    var s = client_sim(perfect_link(), perfect_link(), 1)
+
+    s.hold.push(first)
+    s.hold_for = 2000
+    s.run(UNTIL)
+
+    assert_complete(s, "the ServerHello held back 2 ms")
+    assert(s.client.early_opened >= 1, "a held packet was opened once its keys arrived")
+    assert_eq(s.client.dropped, 0)
+
+    // The server sent nothing again: the held packet was used, not lost and resent.
+    assert_eq(server_datagrams(s).len(), server_datagrams(base).len())
+
+@test
+a_server_hello_reordered_past_the_time_threshold_is_resent_and_the_late_copy_dropped()
+    val base = lossless()
+    val first = first_flight_reorderable(base)
+    val rtt = 2 * DELAY
+
+    // Held back 5 ms, past the 2.5 ms the time threshold allows at a 20 ms RTT. The client's ACK
+    // of the first flight's later Initial reaches the server first, which declares the ServerHello
+    // lost at 9/8 × RTT after sending it and sends it again (RFC 9002 §6.1.2). The client, already
+    // in Handshake, has discarded its Initial keys by the time the copy lands, and drops it
+    // (RFC 9001 §4.9.1).
     var s = client_sim(perfect_link(), perfect_link(), 1)
 
     s.hold.push(first)
     s.hold_for = 5000
     s.run(UNTIL)
 
-    assert_complete(s, "the ServerHello held back")
-    assert(s.client.early_opened >= 1, "a held packet was opened once its keys arrived")
-    assert_eq(s.client.dropped, 0)
+    assert_complete(s, "the ServerHello held back 5 ms")
+    assert(s.client.early_opened >= 1, "the Handshake packet was held and opened")
 
-    // Nothing was sent again: the held packet was used, not lost and probed for.
-    assert_eq(s.log.len(), base.log.len())
+    val sent = server_datagrams(s)
+
+    assert_eq(sent.len(), server_datagrams(base).len() + 1)
+
+    var resent = 0
+
+    for i in sent.view()
+        if s.log[i].at == base.log[first].at + rtt * 9 / 8
+            resent += 1
+            assert_eq(s.log[i].carries, CARRIES_INITIAL)
+
+    assert_eq(resent, 1)
+
+    // The only packet the client dropped is that copy: an Initial after its Initial space went.
+    assert_eq(s.client.dropped, 1)
+    assert(s.client.spaces[0].discarded, "the client's Initial space is discarded")
 
 @test
 held_packets_whose_space_was_discarded_are_dropped()

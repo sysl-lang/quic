@@ -1,0 +1,138 @@
+module sh.sysl.quic
+
+// Congestion control (RFC 9002 §7): how many bytes may be in flight, and how fast they leave.
+//
+// A `Controller` owns the congestion window and reacts to what recovery tells it: a packet sent,
+// one acknowledged, a congestion event (loss or an ECN CE mark). The connection keeps the count of
+// bytes in flight and asks the window. `NewReno` is RFC 9002 Appendix B, function by function.
+//
+// The `Pacer` spreads a window's worth of packets over a round trip (§7.7) instead of sending them
+// in one burst: a token bucket filled at `1.25 × cwnd / smoothed_rtt`, holding at most
+// `PACER_BURST` datagrams.
+
+// The reduction a congestion event makes to the window: it halves (`kLossReductionFactor`, B.2).
+val LOSS_REDUCTION_DIVISOR: u64 = 2
+
+// How many datagrams the pacer lets out at once.
+val PACER_BURST: u64 = 10
+
+// A congestion controller. Times are microseconds; sizes are bytes of UDP payload.
+trait Controller
+    // A packet counted in bytes in flight was sent.
+    on_sent(*self, now: u64, bytes: u64)
+    // A packet in flight, sent at `sent_time`, was acknowledged.
+    on_acked(*self, now: u64, sent_time: u64, bytes: u64, rtt: Rtt)
+    // Packets were lost, the newest sent at `sent_time`; `persistent` when the losses amount to
+    // persistent congestion (§7.6).
+    on_congestion(*self, now: u64, sent_time: u64, persistent: bool)
+    // The peer reported a CE mark on a packet sent at `sent_time`.
+    on_ecn_ce(*self, now: u64, sent_time: u64)
+    // The congestion window: how many bytes may be in flight.
+    window(self) -> u64
+    // Whether a packet sent at `sent_time` was sent before the current recovery period began.
+    in_recovery(self, sent_time: u64) -> bool
+
+// RFC 9002 Appendix B's NewReno: slow start until the first loss, then congestion avoidance adding
+// one datagram per window acknowledged; a congestion event halves the window once per recovery
+// period, and persistent congestion collapses it to the minimum.
+struct NewReno
+    max_datagram: u64
+    cwnd: u64
+    // `None` is the slow-start threshold's initial infinity.
+    ssthresh: Option[u64]
+    // When the current recovery period began; `None` outside one.
+    recovery_start: Option[u64]
+
+    // `kMinimumWindow` (B.2): two datagrams.
+    min_window(self) -> u64 = 2 * self.max_datagram
+
+    // Whether the window is still growing by every byte acknowledged.
+    in_slow_start(self) -> bool =
+        self.ssthresh match
+            Some(t) -> self.cwnd < t
+            None -> true
+end NewReno
+
+impl Controller for NewReno
+    on_sent(*self, now: u64, bytes: u64) = ()
+
+    // B.5 `OnPacketsAcked`, one packet at a time.
+    on_acked(*self, now: u64, sent_time: u64, bytes: u64, rtt: Rtt)
+        if self.in_recovery(sent_time) then return
+
+        if self.in_slow_start() then self.cwnd += bytes else self.cwnd += self.max_datagram * bytes / self.cwnd
+    end on_acked
+
+    // B.6 `OnCongestionEvent`, then B.8's persistent-congestion collapse.
+    on_congestion(*self, now: u64, sent_time: u64, persistent: bool)
+        if !self.in_recovery(sent_time)
+            self.recovery_start = Some(now)
+
+            val t = self.cwnd / LOSS_REDUCTION_DIVISOR
+
+            self.ssthresh = Some(t)
+            self.cwnd = max(t, self.min_window())
+
+        if persistent
+            self.cwnd = self.min_window()
+            self.recovery_start = None
+    end on_congestion
+
+    // B.7: a CE mark is a congestion event like a loss.
+    on_ecn_ce(*self, now: u64, sent_time: u64) = self.on_congestion(now, sent_time, false)
+
+    window(self) -> u64 = self.cwnd
+
+    // B.4 `InCongestionRecovery`.
+    in_recovery(self, sent_time: u64) -> bool =
+        self.recovery_start match
+            Some(s) -> sent_time <= s
+            None -> false
+end Controller
+
+// A NewReno controller for datagrams of `max_datagram` bytes, with B.2's initial window: ten
+// datagrams, capped at the larger of 14 720 bytes and two datagrams.
+new_reno(max_datagram: u64) -> &NewReno =
+    NewReno(max_datagram, min(10 * max_datagram, max(14_720, 2 * max_datagram)), None, None)
+
+// A token bucket pacing what is sent to `1.25 × cwnd / smoothed_rtt` bytes a microsecond.
+struct Pacer
+    // Bytes that may leave now.
+    tokens: u64
+    // When the bucket was last filled.
+    filled_at: u64
+    // The most it holds: `PACER_BURST` datagrams.
+    capacity: u64
+
+    // Adds what `cwnd` and `srtt` earned since the bucket was last filled. A time too short to earn
+    // a whole byte leaves `filled_at` alone, so short intervals add up rather than vanish.
+    private fill(*self, now: u64, cwnd: u64, srtt: u64)
+        if now <= self.filled_at then return
+
+        val earned = (now - self.filled_at) * cwnd * 5 / (4 * max(srtt, 1))
+
+        if earned == 0 then return
+
+        self.tokens = min(self.capacity, self.tokens + earned)
+        self.filled_at = now
+    end fill
+
+    // When a packet of `size` bytes may leave: `None` for now, or the first time the bucket holds
+    // it.
+    release(*self, now: u64, size: u64, cwnd: u64, srtt: u64) -> Option[u64]
+        self.fill(now, cwnd, srtt)
+
+        if self.tokens >= size then return None
+
+        val need = size - self.tokens
+        val rate = 5 * max(cwnd, 1)
+
+        Some(now + (need * 4 * max(srtt, 1) + rate - 1) / rate)
+    end release
+
+    // A packet of `size` bytes left.
+    on_sent(*self, size: u64) = self.tokens = if self.tokens > size then self.tokens - size else 0
+end Pacer
+
+// A full pacer for datagrams of `max_datagram` bytes.
+pacer(max_datagram: u64) -> Pacer = Pacer(PACER_BURST * max_datagram, 0, PACER_BURST * max_datagram)

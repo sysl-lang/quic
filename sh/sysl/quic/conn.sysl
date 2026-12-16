@@ -24,6 +24,15 @@ val MAX_DATAGRAM: usize = 1200
 // CRYPTO frame's worth of bytes, and the tag.
 private val MIN_PACKET_ROOM: usize = 96
 
+// How many packets that arrived before their keys a connection holds; more are dropped. A
+// handshake's reordering puts a flight's worth ahead of its keys at most.
+val EARLY_LIMIT: usize = 16
+
+// A packet held until its space's keys arrive.
+struct Early
+    id: SpaceId
+    bytes: Buf[u8]
+
 // The shortest Destination Connection ID a client's first Initial may carry (RFC 9000 §7.2).
 val MIN_INITIAL_DCID_LEN: usize = 8
 
@@ -202,6 +211,31 @@ struct Connection
     // one that did not open.
     private[quic] dropped: u64
 
+    // Loss detection, the congestion controller and the pacer (`recovery.sysl`, `congestion.sysl`).
+    private[quic] recovery: Recovery
+    private[quic] cc: &Controller
+    private[quic] pacer: Pacer
+    // When the pacer next lets new data out, if it is what holds data back.
+    private[quic] pace_until: Option[u64]
+    // Probe packets each space owes after a probe timeout.
+    private[quic] probes: [3]u32
+    // Packets declared lost.
+    private[quic] lost_packets: u64
+
+    // Anti-amplification (RFC 9000 §8.1): until the peer's address is validated, a server sends at
+    // most three times the bytes it has received. A client's peer needs no validating.
+    private[quic] validated: bool
+    private[quic] received_bytes: u64
+    private[quic] sent_bytes: u64
+
+    // Packets that arrived before the keys to open them (RFC 9001 §5.7), opened once the keys come,
+    // and how many were.
+    private[quic] early: Buf[Early]
+    private[quic] early_opened: u64
+
+    // The time of the call being handled.
+    private[quic] clock: u64
+
     side(self) -> Side = self.role
 
     // The application protocol ALPN settled on, once the handshake is complete.
@@ -224,12 +258,18 @@ struct Connection
         Some(event)
     end poll
 
-    // When `transmit` must next be called even if nothing arrives: the earliest delayed ACK.
-    // `None` when nothing is pending.
+    // When the connection must next be called even if nothing arrives: `timeout` then `transmit`.
+    // The earliest of a delayed ACK, the loss-detection timer and the pacer's release; `None` when
+    // nothing is pending.
     deadline(self) -> Option[u64]
         if self.phase != Phase.Open then return None
 
-        var soonest: Option[u64] = None
+        var soonest = self.recovery.timer
+
+        // A server at its amplification limit sends nothing until more arrives.
+        if self.amplification_blocked() then return soonest
+
+        if self.pace_until is Some(t) then soonest = Some(sooner(soonest, t))
 
         for i in 0..<3
             if !self.spaces[i].can_send() || !self.spaces[i].ack_pending then continue
@@ -242,10 +282,15 @@ struct Connection
     // -- receiving -------------------------------------------------------------------------------
 
     // A datagram arrived at `now`. It is decrypted in place, so `datagram` is changed. Packets that
-    // do not parse, do not open or belong to no live space are dropped (RFC 9000 §12.2); an error in
-    // one that opened closes the connection.
+    // do not parse, do not open or belong to no live space are dropped (RFC 9000 §12.2), and ones
+    // whose keys have not arrived yet are held for them; an error in one that opened closes the
+    // connection.
     private[quic] receive(*self, now: u64, datagram: []u8)
+        self.clock = now
+
         if self.phase != Phase.Open then return
+
+        self.received_bytes += u64(datagram.len)
 
         var walk = packets(datagram, usize(self.local_cid.len))
 
@@ -254,17 +299,65 @@ struct Connection
                 Some(Ok(h)) -> h
                 _ -> break
 
-            self.frame_in_hand = 0
-
-            self.receive_packet(now, datagram, h) match
-                Ok(_) -> ()
-                Err(e) ->
-                    self.close_with(e)
-                    return
-
-            if self.phase != Phase.Open then return
+            if !self.receive_one(now, datagram, h) then return
         end loop
+
+        self.open_early(now)
+
+        // More received may lift the amplification limit, which re-arms the timer.
+        if self.phase == Phase.Open then self.set_timer()
     end receive
+
+    // Takes in one packet of a datagram; `false` when it closed the connection or the connection is
+    // no longer open.
+    private receive_one(*self, now: u64, datagram: []u8, h: Header) -> bool
+        self.frame_in_hand = 0
+
+        self.receive_packet(now, datagram, h) match
+            Ok(_) -> ()
+            Err(e) ->
+                self.close_with(e)
+                return false
+
+        self.phase == Phase.Open
+    end receive_one
+
+    // Opens the packets held for keys that have since arrived, oldest first, until none can be:
+    // opening one may bring the keys for the next.
+    private open_early(*self, now: u64)
+        var i: usize = 0
+
+        while i < self.early.len() && self.phase == Phase.Open
+            val id = self.early[i].id
+
+            if self.spaces[space_index(id)].discarded
+                self.early.remove(i)
+                self.dropped += 1
+                continue
+
+            if !self.opens_now(id)
+                i += 1
+                continue
+
+            var held = self.early.remove(i)
+            val packet = held.bytes.view_mut()
+            var walk = packets(packet, usize(self.local_cid.len))
+
+            self.early_opened += 1
+
+            walk.next() match
+                Some(Ok(h)) ->
+                    if !self.receive_one(now, packet, h) then return
+                _ -> self.dropped += 1
+
+            i = 0
+        end while
+    end open_early
+
+    // Whether a packet of space `id` can be opened now. A server opens no 1-RTT packet before its
+    // handshake completes (RFC 9001 §5.7).
+    private opens_now(self, id: SpaceId) -> bool =
+        self.spaces[space_index(id)].can_receive() && !(id == SpaceId.Data && self.role == Side.Server && !self.handshake_complete)
 
     private receive_packet(*self, now: u64, datagram: []u8, h: Header) -> Result[unit, TransportError]
         val id = space_of_packet(h.kind) match
@@ -273,12 +366,22 @@ struct Connection
 
         val i = space_index(id)
 
-        // 0-RTT is not accepted by this version; a server not yet complete opens no 1-RTT packet
-        // (RFC 9001 §5.7).
-        val refused = h.kind == ZeroRtt || (id == SpaceId.Data && self.role == Side.Server && !self.handshake_complete)
-
-        if refused || !self.addressed_here(h) || !self.spaces[i].can_receive()
+        // 0-RTT is not accepted by this version.
+        if h.kind == ZeroRtt || !self.addressed_here(h) || self.spaces[i].discarded
             self.dropped += 1
+            return Ok(())
+
+        // A packet whose keys have not arrived is held until they do, as one reordered ahead of the
+        // packet carrying what makes them would be (RFC 9001 §5.7).
+        if !self.opens_now(id)
+            if self.early.len() < EARLY_LIMIT
+                var copy: Buf[u8] = buf()
+
+                copy.extend(datagram[h.start..<h.end])
+                self.early.push(Early(id, copy))
+            else
+                self.dropped += 1
+
             return Ok(())
 
         val packet = datagram[h.start..<h.end]
@@ -309,8 +412,11 @@ struct Connection
 
         self.spaces[i].on_received(opened.pn, eliciting, now, self.config.transport.max_ack_delay_ms * 1000)
 
-        // A server discards its Initial keys once it has processed a Handshake packet.
-        if self.role == Side.Server && id == SpaceId.Handshake && !self.spaces[0].discarded then self.spaces[0].discard()
+        // A server discards its Initial keys once it has processed a Handshake packet, which also
+        // validates the client's address (RFC 9000 §8.1).
+        if self.role == Side.Server && id == SpaceId.Handshake
+            self.validated = true
+            self.drop_space(0)
 
         Ok(())
     end receive_packet
@@ -343,7 +449,7 @@ struct Connection
             if f.is_ack_eliciting() then eliciting = true
 
             f match
-                Ack(a) -> self.spaces[space_index(id)].on_ack(a)?
+                Ack(a) -> self.on_ack_frame(space_index(id), a)?
                 Crypto(offset, data) -> self.on_crypto(id, offset, data)?
                 ConnectionClose(code, _, reason) ->
                     self.on_peer_close(false, code, reason)
@@ -385,7 +491,7 @@ struct Connection
         if self.confirmed then return
 
         self.confirmed = true
-        self.spaces[1].discard()
+        self.drop_space(1)
         self.events.push(Event.HandshakeConfirmed)
     end confirm
 
@@ -416,9 +522,17 @@ struct Connection
     // A datagram coalesces a packet from each space with something to send, Initial first. **A
     // client pads every datagram carrying an Initial to 1200 bytes, and a server every one carrying
     // an ack-eliciting Initial** (RFC 9000 §14.1), with PADDING frames in the datagram's last packet.
+    //
+    // New ack-eliciting data waits for room in the congestion window and for the pacer; ACKs,
+    // probes and CONNECTION_CLOSE do not. A server whose client's address is not yet validated
+    // sends nothing that would take it past three times what it has received.
     private[quic] transmit(*self, now: u64, out: []u8) -> Option[usize]
+        self.clock = now
+        self.pace_until = None
+
         if out.len < MAX_DATAGRAM then return None
         if self.phase != Phase.Open && self.phase != Phase.Closing then return None
+        if self.amplification_blocked() then return None
 
         val cap = MAX_DATAGRAM
         var wants = [false, false, false]
@@ -450,19 +564,25 @@ struct Connection
 
         if self.phase == Phase.Closing then self.phase = Phase.Closed
 
+        self.sent_bytes += u64(e.pos)
+
         // A client discards its Initial keys once it has sent a Handshake packet.
-        if self.role == Side.Client && sent_handshake && !self.spaces[0].discarded then self.spaces[0].discard()
+        if self.role == Side.Client && sent_handshake then self.drop_space(0)
 
         Some(e.pos)
     end transmit
 
     // Whether space `i` has a packet to send at `now`.
-    private wants_to_send(self, i: usize, now: u64) -> bool
+    private wants_to_send(*self, i: usize, now: u64) -> bool
         if !self.spaces[i].can_send() then return false
         if self.phase == Phase.Closing then return true
+        if self.spaces[i].ack_due(now) || self.probes[i] > 0 then return true
 
-        self.spaces[i].ack_due(now) || self.spaces[i].crypto_send.has_unsent() || (i == 2 && self.handshake_done_pending)
+        self.has_data(i) && self.may_send_data(now)
     end wants_to_send
+
+    // Whether space `i` has new ack-eliciting data waiting.
+    private has_data(self, i: usize) -> bool = self.spaces[i].crypto_send.has_unsent() || (i == 2 && self.handshake_done_pending)
 
     // Writes, seals and records one packet of space `i`. `pad` says the datagram must reach 1200
     // bytes, and becomes so when this packet makes it so; `later` that another space wants to send
@@ -489,24 +609,32 @@ struct Connection
 
         var frames: Buf[Sent] = buf()
         var eliciting = false
+        val probing = self.probes[i] > 0
 
         if self.phase == Phase.Closing
             Frame.ConnectionClose(self.close_code, self.close_frame_type, none).put(e)
         else
             if self.spaces[i].ack_pending then self.spaces[i].put_ack_frame(e, now, self.ack_exponent(i), &frames)
 
-            if i == 2 && self.handshake_done_pending && Frame.HandshakeDone.put(e)
-                frames.push(Sent.HandshakeDone)
-                self.handshake_done_pending = false
-                eliciting = true
+            // New data goes when the window and the pacer allow, or as a probe, which neither
+            // holds back (RFC 9002 §7.5).
+            if probing || (self.has_data(i) && self.may_send_data(now))
+                if i == 2 && self.handshake_done_pending && Frame.HandshakeDone.put(e)
+                    frames.push(Sent.HandshakeDone)
+                    self.handshake_done_pending = false
+                    eliciting = true
 
-            loop
-                self.spaces[i].crypto_send.put_frame(e) match
-                    Some(s) ->
-                        frames.push(s)
-                        eliciting = true
-                    None -> break
-            end loop
+                loop
+                    self.spaces[i].crypto_send.put_frame(e) match
+                        Some(s) ->
+                            frames.push(s)
+                            eliciting = true
+                        None -> break
+                end loop
+            end if
+
+            // A probe with nothing else to carry is a PING.
+            if probing && !eliciting && Frame.Ping.put(e) then eliciting = true
         end if
 
         if e.pos == m.pn_offset + m.pn_len
@@ -519,9 +647,10 @@ struct Connection
         // not fit after it (a seal may add up to four bytes of its own padding).
         // A packet that fills the datagram leaves `e.pos + PACKET_TAG_LEN + 4` past `cap`.
         val last = !later || e.pos + PACKET_TAG_LEN + 4 + MIN_PACKET_ROOM > cap
+        var padded = false
 
         if *pad && last && e.pos + PACKET_TAG_LEN < MIN_INITIAL_DATAGRAM
-            Frame.Padding(MIN_INITIAL_DATAGRAM - PACKET_TAG_LEN - e.pos).put(e)
+            padded = Frame.Padding(MIN_INITIAL_DATAGRAM - PACKET_TAG_LEN - e.pos).put(e)
 
         val keys = self.spaces[i].write_keys.unwrap()
 
@@ -529,8 +658,13 @@ struct Connection
             e.pos = start
             return false
 
+        if probing && eliciting then self.probes[i] -= 1
+
+        val p = SentPacket(pn, now, u32(e.pos - start), eliciting, eliciting || padded, frames)
+
         self.spaces[i].take_pn()
-        self.spaces[i].on_sent(SentPacket(pn, now, u32(e.pos - start), eliciting, frames))
+        self.spaces[i].on_sent(p)
+        self.on_packet_sent(i, p)
         true
     end put_packet
 
@@ -590,7 +724,19 @@ private fresh(side: Side, config: &sync Config, tls: &QuicTls, local: Connection
         tls_failure = "",
         events = buf(),
         polled = 0,
-        dropped = 0)
+        dropped = 0,
+        recovery = recovery(config.transport.initial_rtt_ms * 1000),
+        cc = new_reno(u64(MAX_DATAGRAM)),
+        pacer = pacer(u64(MAX_DATAGRAM)),
+        pace_until = None,
+        probes = [0, 0, 0],
+        lost_packets = 0,
+        validated = side == Side.Client,
+        received_bytes = 0,
+        sent_bytes = 0,
+        early = buf(),
+        early_opened = 0,
+        clock = 0)
 
     Ok(made)
 end fresh

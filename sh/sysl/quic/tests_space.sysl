@@ -28,7 +28,7 @@ private ack_written(sp: *PacketSpace, now: u64, exponent: u64) -> AckFrame
             AckFrame(0, 0, 0, 0, out[..<0], None)
 end ack_written
 
-private sent_packet(pn: u62, frames: Buf[Sent]) -> SentPacket = SentPacket(pn, 0, 100, true, frames)
+private sent_packet(pn: u62, frames: Buf[Sent]) -> SentPacket = SentPacket(pn, 0, 100, true, true, frames)
 
 // -- when an ACK is owed ---------------------------------------------------------------------------
 
@@ -162,8 +162,10 @@ a_space_refuses_an_ack_of_a_packet_never_sent()
     sp.take_pn()
     sp.take_pn()
 
-    assert(sp.on_ack(AckFrame(2, 0, 0, 0, [u8(0)][..<0], None)) == Err(ProtocolViolation), "2 was never sent")
-    assert(sp.on_ack(AckFrame(1, 0, 0, 0, [u8(0)][..<0], None)).is_ok(), "1 was")
+    var acked: Buf[SentPacket] = buf()
+
+    assert(sp.on_ack(AckFrame(2, 0, 0, 0, [u8(0)][..<0], None), &acked) == Err(ProtocolViolation), "2 was never sent")
+    assert(sp.on_ack(AckFrame(1, 0, 0, 0, [u8(0)][..<0], None), &acked).is_ok(), "1 was")
     assert(sp.largest_acked == Some(1), "the largest acked")
 
 @test
@@ -176,14 +178,23 @@ an_ack_removes_exactly_the_packets_it_covers()
         sp.on_sent(sent_packet(pn, buf()))
 
     // Packets 4 and 5, and 1: largest 5, first range 1, then a gap of 1 (2 and 3) and a range of 0.
-    sp.on_ack(AckFrame(5, 0, 1, 1, [u8(1), 0][..], None)).unwrap()
+    var acked: Buf[SentPacket] = buf()
+
+    sp.on_ack(AckFrame(5, 0, 1, 1, [u8(1), 0][..], None), &acked).unwrap()
 
     assert_eq(sp.sent.len(), 3)
     assert(sp.sent[0].pn == 0 && sp.sent[1].pn == 2 && sp.sent[2].pn == 3, "0, 2 and 3 remain")
 
-    // The same ACK again changes nothing.
-    sp.on_ack(AckFrame(5, 0, 1, 1, [u8(1), 0][..], None)).unwrap()
+    // The packets newly acknowledged are handed back, the highest range first.
+    assert_eq(acked.len(), 3)
+    assert(acked[0].pn == 4 && acked[1].pn == 5 && acked[2].pn == 1, "4, 5 and 1 are acknowledged")
+
+    // The same ACK again changes nothing and acknowledges nothing new.
+    var again: Buf[SentPacket] = buf()
+
+    sp.on_ack(AckFrame(5, 0, 1, 1, [u8(1), 0][..], None), &again).unwrap()
     assert_eq(sp.sent.len(), 3)
+    assert_eq(again.len(), 0)
 
 @test
 an_acknowledged_ack_stops_old_ranges_being_reported()
@@ -201,7 +212,9 @@ an_acknowledged_ack_stops_old_ranges_being_reported()
     val pn = sp.take_pn()
 
     sp.on_sent(sent_packet(pn, frames))
-    sp.on_ack(AckFrame(pn, 0, 0, 0, [u8(0)][..<0], None)).unwrap()
+    var acked: Buf[SentPacket] = buf()
+
+    sp.on_ack(AckFrame(pn, 0, 0, 0, [u8(0)][..<0], None), &acked).unwrap()
 
     // Everything below 7 is forgotten, and counts as a duplicate from now on.
     assert(sp.received.min() == Some(7), "only 7 is kept")

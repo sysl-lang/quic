@@ -2,21 +2,26 @@ module sh.sysl.quic
 @tests
 
 import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
 
-// A network in memory joining a client connection to a server connection: every datagram is
-// delivered, intact and in order, a fixed delay after it was sent, and the clock is the simulator's
-// own. It is deterministic: the same connections and delay give the same run, datagram for
+// A network in memory joining a client connection to a server connection, with a clock of its own.
+// Each direction is a `Link`: a fixed delay plus seeded jitter, a chance of loss, and a chance of a
+// datagram being held back so later ones overtake it. Particular datagrams can be lost or held back
+// by their number (`drop`, `hold`), counting both directions in the order sent, as `log` numbers
+// them. It is deterministic: the same connections, links and seed give the same run, datagram for
 // datagram.
 //
-// The loop sends everything each end has, then moves the clock to the earliest of the next delivery
-// and the ends' deadlines, delivers what has arrived, and repeats until nothing is in flight or
-// pending.
+// The loop fires each end's timers when its deadline has passed, sends everything each end has,
+// then moves the clock to the earliest of the next delivery and the ends' deadlines, delivers what
+// has arrived, and repeats until nothing is in flight or pending.
 //
-// **Every datagram is recorded** (`Datagram`), with a copy of its bytes as sent and the packet types it
-// coalesced, so a test can check what each end put on the wire, and replay it.
+// **Every datagram is recorded** (`Datagram`), with a copy of its bytes as sent, the packet types it
+// coalesced and whether the network lost it, so a test can check what each end put on the wire, and
+// replay it.
 //
-// Loss, reordering, duplication and the rest of the design's link model come with recovery; the
-// `Flight` queue is where a link would drop or delay a datagram.
+// **Anti-amplification is asserted on every datagram the server sends**: until a datagram carrying
+// a Handshake packet has reached the server, it has sent at most three times the bytes that reached
+// it (RFC 9000 §8.1). The simulator counts both itself, from what it delivered.
 
 // The packet types a datagram carried, one bit each.
 val CARRIES_INITIAL: u8 = 1
@@ -29,12 +34,27 @@ struct Datagram
     at: u64
     bytes: Buf[u8]
     carries: u8
+    // The network lost it.
+    lost: bool
 
 // A datagram on its way.
 struct Flight
     to_server: bool
     arrives: u64
     bytes: Buf[u8]
+
+// One direction of the network.
+struct Link
+    // The chance, in percent, that a datagram is lost.
+    loss_percent: u64
+    // The chance, in percent, that a datagram is held back by `reorder_delay` more.
+    reorder_percent: u64
+    reorder_delay: u64
+    // Up to this much more delay, uniformly, on every datagram.
+    jitter: u64
+
+// A link that loses, reorders and jitters nothing.
+perfect_link() -> Link = Link(0, 0, 0, 0)
 
 struct Sim
     server_config: &sync Config
@@ -51,13 +71,28 @@ struct Sim
     flights: Buf[Flight]
     log: Buf[Datagram]
 
+    rng: Rng
+    to_server: Link
+    to_client: Link
+    // Datagrams, by their index in `log`, that the network loses, and that it holds back by
+    // `hold_for`.
+    drop: Buf[usize]
+    hold: Buf[usize]
+    hold_for: u64
+
+    // What reached the server and what it sent, and whether a Handshake packet has reached it.
+    server_received: u64
+    server_sent: u64
+    server_validated: bool
+
     // The server connection, once made.
     srv(self) -> &Connection = self.server.unwrap()
 
     // Runs until nothing is in flight and neither end has anything pending, or the clock passes
     // `until`.
     run(*self, until: u64)
-        for _ in 0..<10_000
+        for _ in 0..<100_000
+            self.fire()
             self.flush()
 
             var next: Option[u64] = None
@@ -84,6 +119,16 @@ struct Sim
         assert(false, "the simulation never settled")
     end run
 
+    // Lets each end whose deadline has passed act on it.
+    private fire(*self)
+        if self.client.deadline() is Some(t)
+            if t <= self.now then self.client.timeout(self.now)
+
+        if self.server is Some(s)
+            if s.deadline() is Some(t)
+                if t <= self.now then s.timeout(self.now)
+    end fire
+
     // Hands `bytes` to one end now, making the server for the client's first datagram.
     deliver(*self, to_server: bool, bytes: Buf[u8])
         var b = bytes
@@ -91,6 +136,10 @@ struct Sim
         if !to_server
             self.client.receive(self.now, b.view_mut())
             return
+
+        self.server_received += u64(b.len())
+
+        if carried(b.view(), usize(self.server_cid.len)) & CARRIES_HANDSHAKE != 0 then self.server_validated = true
 
         if self.server.is_none()
             var r = reader(b.view())
@@ -128,12 +177,37 @@ struct Sim
             Some(n) -> n
             None -> return false
 
+        if !client
+            self.server_sent += u64(n)
+
+            if !self.server_validated
+                assert(self.server_sent <= 3 * self.server_received, s"the server sent ${self.server_sent} bytes on ${self.server_received} received before validating the client")
+
         var bytes: Buf[u8] = buf()
 
         bytes.extend(out[..<n])
 
-        self.log.push(Datagram(client, self.now, bytes, carried(out[..<n], if client then usize(self.server_cid.len) else usize(self.client.local_cid.len))))
-        self.flights.push(Flight(client, self.now + self.delay, bytes))
+        val index = self.log.len()
+        val link = if client then self.to_server else self.to_client
+        val lost = contains(self.drop.view(), index) || (link.loss_percent > 0 && self.rng.below(100) < link.loss_percent)
+
+        self.log.push(Datagram(client, self.now, copy(bytes.view()), carried(out[..<n], if client then usize(self.server_cid.len) else usize(self.client.local_cid.len)), lost))
+
+        if lost then return true
+
+        var arrives = self.now + self.delay
+
+        if link.jitter > 0 then arrives += self.rng.below(link.jitter + 1)
+        if link.reorder_percent > 0 && self.rng.below(100) < link.reorder_percent then arrives += link.reorder_delay
+        if contains(self.hold.view(), index) then arrives += self.hold_for
+
+        // In arrival order; datagrams arriving together keep the order they were sent in.
+        var at = self.flights.len()
+
+        while at > 0 && self.flights[at - 1].arrives > arrives
+            at -= 1
+
+        self.flights.insert(at, Flight(client, arrives, bytes))
         true
     end send_from
 end Sim
@@ -145,6 +219,20 @@ private earliest(a: Option[u64], b: Option[u64]) -> Option[u64] =
                 Some(y) -> Some(if x < y then x else y)
                 None -> a
         None -> b
+
+private contains(xs: []const usize, x: usize) -> bool
+    for y in xs
+        if y == x then return true
+
+    false
+end contains
+
+private copy(b: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    out.extend(b)
+    out
+end copy
 
 // The packet types a datagram coalesces, read from the headers in the clear.
 carried(datagram: []const u8, short_cid_len: usize) -> u8
@@ -174,6 +262,16 @@ cid_of(fill: u8, n: usize) -> ConnectionId
 end cid_of
 
 // A simulator with `client` connected to nothing yet, its server made from `server_config` on the
-// first datagram, and a one-way delay of `delay` microseconds.
+// first datagram, and a one-way delay of `delay` microseconds on perfect links.
 sim(client: &Connection, server_config: &sync Config, delay: u64) -> Sim =
-    Sim(server_config, client, None, cid_of(0x5e, 8), None, 0, delay, buf(), buf())
+    Sim(server_config, client, None, cid_of(0x5e, 8), None, 0, delay, buf(), buf(), rng(1, 1), perfect_link(), perfect_link(), buf(), buf(), 0, 0, 0, false)
+
+// `sim` over links `up` (client to server) and `down`, drawing chances from `seed`.
+lossy_sim(client: &Connection, server_config: &sync Config, delay: u64, up: Link, down: Link, seed: u64) -> Sim
+    var s = sim(client, server_config, delay)
+
+    s.rng = rng(seed, 1)
+    s.to_server = up
+    s.to_client = down
+    s
+end lossy_sim

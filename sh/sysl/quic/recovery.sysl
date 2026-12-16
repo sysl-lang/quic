@@ -1,0 +1,433 @@
+module sh.sysl.quic
+
+import sysl.buf.{Buf, buf}
+
+// Loss detection and recovery (RFC 9002 §§5–6), transcribed from Appendix A function by function:
+// `OnPacketSent` is `on_packet_sent`, `OnAckReceived` is `on_ack_frame`, `UpdateRtt` is
+// `Rtt.update`, `DetectAndRemoveLostPackets` is `detect_lost`, `SetLossDetectionTimer` is
+// `set_timer`, `GetPtoTimeAndSpace` is `pto_time_and_space` and `OnLossDetectionTimeout` is
+// `on_loss_timeout`. Every time is in microseconds.
+//
+// A packet is lost when a packet sent at least `PACKET_THRESHOLD` later has been acknowledged, or
+// when it was sent more than 9/8 of a round trip before the newest acknowledgement. When nothing is
+// acknowledged for a probe timeout (PTO), one or two ack-eliciting probes go out in the space the
+// timeout was for, its unacknowledged CRYPTO data is sent again, and the timeout doubles. What a
+// lost packet carried is put back to be sent in fresh packets (RFC 9000 §13.3): CRYPTO ranges and
+// HANDSHAKE_DONE; ACK and PADDING never are.
+
+// `kPacketThreshold` (§6.1.1).
+val PACKET_THRESHOLD: u62 = 3
+
+// `kGranularity` (§6.1.2): 1 ms.
+val GRANULARITY: u64 = 1000
+
+// `kPersistentCongestionThreshold` (§7.6.1).
+val PERSISTENT_CONGESTION_THRESHOLD: u64 = 3
+
+// The largest number of doublings a probe timeout takes, keeping the shifted period inside 64 bits.
+private val MAX_BACKOFF: u32 = 24
+
+// The round-trip estimate (§5, A.3).
+struct Rtt derives Eq, Display
+    latest: u64
+    smoothed: u64
+    rttvar: u64
+    min: u64
+    // Whether a sample has been taken; before one, `smoothed` and `rttvar` are the initial RTT's.
+    sampled: bool
+
+    // A.7 `UpdateRtt`, with `latest` already measured: the peer's `ack_delay` is subtracted when it
+    // leaves the sample at least `min`, and is capped at `max_ack_delay` once the handshake is
+    // confirmed (`None` before).
+    update(*self, latest: u64, ack_delay: u64, max_ack_delay: Option[u64])
+        self.latest = latest
+
+        if !self.sampled
+            self.sampled = true
+            self.min = latest
+            self.smoothed = latest
+            self.rttvar = latest / 2
+            return
+
+        self.min = min(self.min, latest)
+
+        val delay =
+            max_ack_delay match
+                Some(m) -> min(ack_delay, m)
+                None -> ack_delay
+
+        val adjusted = if latest >= self.min + delay then latest - delay else latest
+        val diff = if self.smoothed > adjusted then self.smoothed - adjusted else adjusted - self.smoothed
+
+        self.rttvar = (3 * self.rttvar + diff) / 4
+        self.smoothed = (7 * self.smoothed + adjusted) / 8
+    end update
+
+    // The probe timeout before backoff and before `max_ack_delay` (§6.2.1):
+    // `smoothed_rtt + max(4 × rttvar, kGranularity)`.
+    pto_base(self) -> u64 = self.smoothed + max(4 * self.rttvar, GRANULARITY)
+
+    // How long after it was sent an unacknowledged packet below the largest acknowledged is lost
+    // (§6.1.2): `max(9/8 × max(latest_rtt, smoothed_rtt), kGranularity)`.
+    loss_delay(self) -> u64 = max(9 * max(self.latest, self.smoothed) / 8, GRANULARITY)
+
+    // How long losses must span to be persistent congestion (§7.6.1).
+    persistent_duration(self, max_ack_delay: u64) -> u64 = (self.pto_base() + max_ack_delay) * PERSISTENT_CONGESTION_THRESHOLD
+end Rtt
+
+// A.4: the estimate before any sample, from the initial RTT.
+rtt(initial: u64) -> Rtt = Rtt(0, initial, initial / 2, 0, false)
+
+// The probe timeout period `base` after `count` timeouts without an acknowledgement: it doubles
+// each time (§6.2.1).
+pto_backoff(base: u64, count: u32) -> u64 = base << u64(min(count, MAX_BACKOFF))
+
+// A.10 `DetectAndRemoveLostPackets` for one space: removes into `lost` every packet the largest
+// acknowledged packet shows lost, by `PACKET_THRESHOLD` or by `rtt.loss_delay()`, and sets the
+// space's `loss_time` to when the earliest of the rest will be.
+detect_lost(sp: *PacketSpace, rtt: Rtt, now: u64, lost: *Buf[SentPacket])
+    sp.loss_time = None
+
+    val largest = sp.largest_acked match
+        Some(l) -> l
+        None -> return
+
+    val delay = rtt.loss_delay()
+    var i: usize = 0
+
+    while i < sp.sent.len()
+        val pn = sp.sent[i].pn
+        val time = sp.sent[i].time
+
+        if pn > largest then break
+
+        val too_old = now >= delay && time <= now - delay
+
+        if too_old || largest >= pn + PACKET_THRESHOLD
+            lost.push(sp.sent.remove(i))
+            continue
+
+        sp.loss_time = Some(sooner(sp.loss_time, time + delay))
+        i += 1
+    end while
+end detect_lost
+
+// §7.6.2: whether `lost`, packets of one space in packet-number order, include two ack-eliciting
+// packets sent more than `duration` apart with every packet between them lost too. Packets sent
+// before the first RTT sample, at `first_sample`, do not count; with no sample there is no
+// persistent congestion.
+persistent_congestion(lost: []const SentPacket, duration: u64, first_sample: Option[u64]) -> bool
+    val since = first_sample match
+        Some(t) -> t
+        None -> return false
+
+    var start: Option[u64] = None
+    var prev: Option[u62] = None
+
+    for p in lost
+        if p.time <= since then continue
+
+        if prev is Some(q)
+            if p.pn != q + 1 then start = None
+
+        prev = Some(p.pn)
+
+        if !p.ack_eliciting then continue
+
+        start match
+            Some(s) ->
+                if p.time - s > duration then return true
+            None -> start = Some(p.time)
+    end for
+
+    false
+end persistent_congestion
+
+// A connection's loss-detection state beyond its spaces' (A.3).
+struct Recovery
+    rtt: Rtt
+    // Probe timeouts since the last acknowledgement that reset the count.
+    pto_count: u32
+    // When the loss-detection timer fires; `None` when it is not armed.
+    timer: Option[u64]
+    // When each space last sent an ack-eliciting packet.
+    last_eliciting: [3]Option[u64]
+    // Bytes of packets in flight, every space together.
+    bytes_in_flight: u64
+    // When the first RTT sample was taken.
+    first_sample: Option[u64]
+
+recovery(initial_rtt: u64) -> Recovery
+    val none: Option[u64] = None
+
+    Recovery(rtt(initial_rtt), 0, None, [none, none, none], 0, None)
+end recovery
+
+// When a probe timeout is due, and for which space.
+struct Pto derives Eq, Display
+    at: u64
+    space: usize
+
+// Recovery's side of a connection.
+impl Connection
+    // A.5 `OnPacketSent`, after the space has recorded `p`.
+    private[quic] on_packet_sent(*self, i: usize, p: SentPacket)
+        if !p.in_flight then return
+
+        if p.ack_eliciting then self.recovery.last_eliciting[i] = Some(p.time)
+
+        self.recovery.bytes_in_flight += u64(p.size)
+        self.cc.on_sent(p.time, u64(p.size))
+        self.pacer.on_sent(u64(p.size))
+        self.set_timer()
+    end on_packet_sent
+
+    // A.7 `OnAckReceived`: an ACK frame arrived in space `i`.
+    private[quic] on_ack_frame(*self, i: usize, a: AckFrame) -> Result[unit, TransportError]
+        val now = self.clock
+        var acked: Buf[SentPacket] = buf()
+
+        self.spaces[i].on_ack(a, &acked)?
+
+        if acked.len() == 0 then return Ok(())
+
+        // An RTT sample when the largest acknowledged is newly acknowledged and something newly
+        // acknowledged was ack-eliciting.
+        var newest: Option[u64] = None
+        var eliciting = false
+
+        for p in acked.view()
+            if p.pn == a.largest then newest = Some(p.time)
+            if p.ack_eliciting then eliciting = true
+
+        if eliciting && newest is Some(sent)
+            self.recovery.rtt.update(if now > sent then now - sent else 0, self.ack_delay_of(i, a.delay), if self.confirmed then Some(self.peer_max_ack_delay()) else None)
+
+            if self.recovery.first_sample.is_none() then self.recovery.first_sample = Some(now)
+
+        var lost: Buf[SentPacket] = buf()
+
+        detect_lost(&self.spaces[i], self.recovery.rtt, now, &lost)
+        self.on_lost(i, lost.view())
+
+        for p in acked.view()
+            if !p.in_flight then continue
+
+            self.recovery.bytes_in_flight -= min(self.recovery.bytes_in_flight, u64(p.size))
+            self.cc.on_acked(now, p.time, u64(p.size), self.recovery.rtt)
+
+        if self.peer_validated_address() then self.recovery.pto_count = 0
+
+        self.set_timer()
+        Ok(())
+    end on_ack_frame
+
+    // The ACK Delay field of an ACK frame in space `i`, in microseconds: scaled by the peer's
+    // exponent in the application space and by the default 3 in the Handshake space. An Initial
+    // ACK's delay is ignored (§5.3).
+    private ack_delay_of(self, i: usize, delay: u62) -> u64
+        if i == 0 then return 0
+
+        val exponent =
+            if i == 2 && self.peer_params is Some(p) then u64(p.ack_delay_exponent) else 3
+
+        u64(delay) << exponent
+    end ack_delay_of
+
+    // The peer's `max_ack_delay`, in microseconds.
+    private peer_max_ack_delay(self) -> u64 =
+        self.peer_params match
+            Some(p) -> u64(p.max_ack_delay) * 1000
+            None -> 25_000
+
+    // A.9 `OnPacketsLost`: takes the packets lost in space `i` out of flight, puts back what they
+    // carried, and tells the controller.
+    private on_lost(*self, i: usize, lost: []const SentPacket)
+        var newest: Option[u64] = None
+
+        for p in lost
+            self.lost_packets += 1
+
+            if p.in_flight
+                self.recovery.bytes_in_flight -= min(self.recovery.bytes_in_flight, u64(p.size))
+                newest = Some(p.time)
+
+            for f in p.frames.view()
+                f match
+                    CryptoData(offset, len) -> self.spaces[i].crypto_send.requeue(offset, len)
+                    HandshakeDone -> self.handshake_done_pending = true
+                    Ack(_) -> ()
+        end for
+
+        val sent = newest match
+            Some(t) -> t
+            None -> return
+
+        val duration = self.recovery.rtt.persistent_duration(self.peer_max_ack_delay())
+
+        self.cc.on_congestion(self.clock, sent, persistent_congestion(lost, duration, self.recovery.first_sample))
+    end on_lost
+
+    // Whether space `i` has an ack-eliciting packet in flight.
+    private eliciting_in_flight(self, i: usize) -> bool
+        for p in self.spaces[i].sent.view()
+            if p.ack_eliciting && p.in_flight then return true
+
+        false
+    end eliciting_in_flight
+
+    private any_eliciting_in_flight(self) -> bool = self.eliciting_in_flight(0) || self.eliciting_in_flight(1) || self.eliciting_in_flight(2)
+
+    // A.6 `PeerCompletedAddressValidation`: a client never has a server's address to validate; a
+    // client knows the server validated it once a Handshake packet is acknowledged or the
+    // handshake is confirmed.
+    private peer_validated_address(self) -> bool =
+        self.role == Side.Server || self.confirmed || self.spaces[1].largest_acked.is_some()
+
+    // A server that has not validated the client's address and may not send another full datagram
+    // (RFC 9000 §8.1).
+    private[quic] amplification_blocked(self) -> bool = !self.validated && 3 * self.received_bytes < self.sent_bytes + u64(MAX_DATAGRAM)
+
+    // A.8 `GetPtoTimeAndSpace`, at `now`.
+    private[quic] pto_time_and_space(self, now: u64) -> Option[Pto]
+        val count = self.recovery.pto_count
+        var duration = pto_backoff(self.recovery.rtt.pto_base(), count)
+
+        // The client's anti-deadlock probe: nothing in flight, so time from now, in the Handshake
+        // space once it has keys.
+        if !self.any_eliciting_in_flight()
+            return Some(Pto(now + duration, if self.spaces[1].can_send() then 1 else 0))
+
+        var best: Option[Pto] = None
+
+        for i in 0..<3
+            if !self.eliciting_in_flight(i) then continue
+
+            if i == 2
+                // Application data is not probed before the handshake is confirmed.
+                if !self.confirmed then return best
+
+                duration += pto_backoff(self.peer_max_ack_delay(), count)
+
+            val at = self.recovery.last_eliciting[i].unwrap_or(now) + duration
+
+            val better =
+                best match
+                    Some(b) -> at < b.at
+                    None -> true
+
+            if better then best = Some(Pto(at, i))
+        end for
+
+        best
+    end pto_time_and_space
+
+    // A.8 `SetLossDetectionTimer`.
+    private[quic] set_timer(*self)
+        var loss: Option[u64] = None
+
+        for i in 0..<3
+            if self.spaces[i].loss_time is Some(t) then loss = Some(sooner(loss, t))
+
+        if loss.is_some()
+            self.recovery.timer = loss
+            return
+
+        // A server at its amplification limit could send nothing when the timer fired.
+        if self.amplification_blocked() || (!self.any_eliciting_in_flight() && self.peer_validated_address())
+            self.recovery.timer = None
+            return
+
+        self.recovery.timer =
+            self.pto_time_and_space(self.clock) match
+                Some(p) -> Some(p.at)
+                None -> None
+    end set_timer
+
+    // What happens at `now` when the connection's deadline passes: the loss-detection timer fires
+    // if it is due. Delayed ACKs and paced packets go out from `transmit`.
+    private[quic] timeout(*self, now: u64)
+        self.clock = now
+
+        if self.phase != Phase.Open then return
+
+        if self.recovery.timer is Some(t)
+            if t <= now then self.on_loss_timeout()
+    end timeout
+
+    // A.9 `OnLossDetectionTimeout`.
+    private on_loss_timeout(*self)
+        val now = self.clock
+        var loss: Option[u64] = None
+        var space: usize = 0
+
+        for i in 0..<3
+            if self.spaces[i].loss_time is Some(t)
+                if loss.is_none() || t < loss.unwrap()
+                    loss = Some(t)
+                    space = i
+        end for
+
+        if loss.is_some()
+            var lost: Buf[SentPacket] = buf()
+
+            detect_lost(&self.spaces[space], self.recovery.rtt, now, &lost)
+            self.on_lost(space, lost.view())
+            self.set_timer()
+            return
+
+        if !self.any_eliciting_in_flight()
+            // The client's anti-deadlock probe: a padded Initial, or a Handshake packet once it
+            // has the keys, which also proves its address (§6.2.2.1).
+            self.probes[if self.spaces[1].can_send() then 1 else 0] = 1
+        else
+            self.pto_time_and_space(now) match
+                Some(p) -> self.probe(p.space)
+                None -> ()
+
+        self.recovery.pto_count += 1
+        self.set_timer()
+    end on_loss_timeout
+
+    // Two probes owed in space `i`, carrying its unacknowledged CRYPTO data again (§6.2.4).
+    private probe(*self, i: usize)
+        self.probes[i] = 2
+
+        for p in self.spaces[i].sent.view()
+            if !p.in_flight then continue
+
+            for f in p.frames.view()
+                if f is CryptoData(offset, len) then self.spaces[i].crypto_send.requeue(offset, len)
+        end for
+    end probe
+
+    // A.11 `OnPacketNumberSpaceDiscarded`, with the space's keys going too (RFC 9001 §4.9): what it
+    // had in flight leaves the count without being lost, and the probe timeout starts over.
+    private[quic] drop_space(*self, i: usize)
+        if self.spaces[i].discarded then return
+
+        for p in self.spaces[i].sent.view()
+            if p.in_flight then self.recovery.bytes_in_flight -= min(self.recovery.bytes_in_flight, u64(p.size))
+
+        self.spaces[i].discard()
+        self.recovery.last_eliciting[i] = None
+        self.recovery.pto_count = 0
+        self.probes[i] = 0
+        self.set_timer()
+    end drop_space
+
+    // Whether new ack-eliciting data may go out at `now`: the window has room for another full
+    // datagram and the pacer lets it leave. When only the pacer holds it back, the time it will is
+    // kept for `deadline`.
+    private[quic] may_send_data(*self, now: u64) -> bool
+        val cwnd = self.cc.window()
+
+        if self.recovery.bytes_in_flight + u64(MAX_DATAGRAM) > cwnd then return false
+
+        self.pacer.release(now, u64(MAX_DATAGRAM), cwnd, self.recovery.rtt.smoothed) match
+            Some(t) ->
+                self.pace_until = Some(sooner(self.pace_until, t))
+                false
+            None -> true
+    end may_send_data
+end Connection

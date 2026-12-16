@@ -8,8 +8,8 @@ import sysl.buf.{Buf, buf}
 //
 // **What a space remembers of what it sent is records, not bytes** (`Sent`): a lost packet's CRYPTO
 // range is put back into the CRYPTO stream's unsent set and a flag is raised again, so retransmission
-// sends fresh frames (RFC 9000 §13.3). Every packet sent stays in `sent` until an ACK covers it; loss
-// detection and the probe timeout (RFC 9002) are what read the rest of that list.
+// sends fresh frames (RFC 9000 §13.3). Every packet sent stays in `sent` until an ACK covers it or loss
+// detection (`recovery.sysl`, RFC 9002) declares it lost.
 
 // One of the three packet-number spaces. 0-RTT and 1-RTT packets share `Data`.
 enum SpaceId derives Display
@@ -50,6 +50,9 @@ struct SentPacket
     time: u64
     size: u32
     ack_eliciting: bool
+    // Counted in bytes in flight: ack-eliciting or padded (RFC 9002 §2). A packet of ACK frames
+    // alone is not.
+    in_flight: bool
     frames: Buf[Sent]
 
 // How many ranges of received packet numbers a space keeps for its ACK frames; older ones are
@@ -68,8 +71,11 @@ struct PacketSpace
     next_pn: u62
     // The largest packet number the peer has acknowledged.
     largest_acked: Option[u62]
-    // Packets sent and not yet acknowledged, in packet-number order.
+    // Packets sent and not yet acknowledged or declared lost, in packet-number order.
     sent: Buf[SentPacket]
+    // When the earliest packet below the largest acknowledged will be lost by the time threshold
+    // (RFC 9002 §6.1.2).
+    loss_time: Option[u64]
 
     // Packet numbers received, for ACK frames.
     received: RangeSet
@@ -183,8 +189,9 @@ struct PacketSpace
     on_sent(*self, p: SentPacket) = self.sent.push(p)
 
     // Takes in an ACK frame the peer sent in this space: every packet it covers is no longer
-    // outstanding. Acknowledging a packet never sent is PROTOCOL_VIOLATION (RFC 9000 §13.1).
-    on_ack(*self, ack: AckFrame) -> Result[unit, TransportError]
+    // outstanding, and those it newly acknowledges are moved to `acked`. Acknowledging a packet
+    // never sent is PROTOCOL_VIOLATION (RFC 9000 §13.1).
+    on_ack(*self, ack: AckFrame, acked: *Buf[SentPacket]) -> Result[unit, TransportError]
         if ack.largest >= self.next_pn then return Err(ProtocolViolation)
 
         self.largest_acked = Some(larger(self.largest_acked, ack.largest))
@@ -196,14 +203,14 @@ struct PacketSpace
                 Some(r) -> r
                 None -> break
 
-            self.acked(r.lo, r.hi)
+            self.acked(r.lo, r.hi, acked)
         end loop
 
         Ok(())
     end on_ack
 
-    // Removes the sent packets numbered `lo` through `hi` and acts on what they carried.
-    private acked(*self, lo: u62, hi: u62)
+    // Moves the sent packets numbered `lo` through `hi` to `out` and acts on what they carried.
+    private acked(*self, lo: u62, hi: u62, out: *Buf[SentPacket])
         var i: usize = 0
 
         while i < self.sent.len()
@@ -219,6 +226,8 @@ struct PacketSpace
 
             for f in p.frames.view()
                 if f is Ack(largest) then self.forget_below(largest)
+
+            out.push(p)
         end while
     end acked
 
@@ -239,6 +248,7 @@ struct PacketSpace
         self.write_keys = None
         self.discarded = true
         self.sent.clear()
+        self.loss_time = None
         self.ack_pending = false
         self.ack_eliciting_unacked = 0
         self.ack_deadline = None
@@ -266,6 +276,7 @@ packet_space(id: SpaceId) -> PacketSpace =
         next_pn = 0,
         largest_acked = None,
         sent = buf(),
+        loss_time = None,
         received = range_set(ACK_RANGES),
         largest_received = None,
         largest_received_time = 0,

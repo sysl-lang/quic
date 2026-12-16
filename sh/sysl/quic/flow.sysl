@@ -1,0 +1,103 @@
+module sh.sysl.quic
+
+// Flow-control credit (RFC 9000 §4), one pair per stream and one for the connection.
+//
+// **Sending**: the peer's limit and how much of it this end has used. A write takes no more than
+// the credit allows, so what a stream buffers is bounded by the peer's window.
+//
+// **Receiving**: the limit this end advertised, the highest the peer reached, and what the
+// application consumed. A new limit is due once less than half the window is left unconsumed, and
+// it is `consumed + window`.
+//
+// **Window auto-tuning.** When a new limit falls due less than two round trips after the last one,
+// the peer is using the window faster than it can be renewed, and the window doubles, up to its cap.
+// A window renewed less often stays as it is, so a slow reader never grows one.
+
+// The most a stream's receive window grows to.
+val MAX_STREAM_WINDOW: u62 = 16 * 1024 * 1024
+
+// The most the connection's receive window grows to.
+val MAX_CONNECTION_WINDOW: u62 = 64 * 1024 * 1024
+
+// What this end may send under the peer's limit.
+struct SendCredit
+    // The peer's limit: MAX_DATA or MAX_STREAM_DATA, or its transport parameter.
+    limit: u62
+    used: u62
+    // The limit a DATA_BLOCKED or STREAM_DATA_BLOCKED was last owed at, and whether it is still to
+    // be sent.
+    blocked_at: Option[u62]
+    blocked_pending: bool
+
+    // How much more may be sent.
+    available(self) -> u62 = if self.limit > self.used then self.limit - self.used else 0
+
+    // This end has more to send than the limit allows: a BLOCKED frame is owed, once per limit.
+    note_blocked(*self)
+        if self.blocked_at == Some(self.limit) then return
+
+        self.blocked_at = Some(self.limit)
+        self.blocked_pending = true
+    end note_blocked
+
+    // A BLOCKED frame sent at `at` was lost: it goes again if the limit has not moved since.
+    blocked_lost(*self, at: u62)
+        if self.blocked_at == Some(at) && self.limit == at then self.blocked_pending = true
+    end blocked_lost
+
+    // Takes the peer's new limit; a smaller one than it had is ignored (RFC 9000 §19.9). Answers
+    // whether the limit rose.
+    raise(*self, to: u62) -> bool
+        if to <= self.limit then return false
+
+        self.limit = to
+        true
+    end raise
+end SendCredit
+
+send_credit(limit: u62) -> SendCredit = SendCredit(limit, 0, None, false)
+
+// What this end lets the peer send.
+struct RecvCredit
+    // How far past what is consumed the peer may send.
+    window: u62
+    // How far auto-tuning may grow `window`.
+    cap: u62
+    // The limit last advertised.
+    limit: u62
+    // What the peer has reached: a stream's highest offset, or their sum over the connection.
+    received: u62
+    // What the application has consumed, or what was discarded unread.
+    consumed: u62
+    // When the last new limit fell due, for auto-tuning.
+    renewed: Option[u64]
+
+    // The peer reached `to`. FLOW_CONTROL_ERROR past the advertised limit.
+    reach(*self, to: u62) -> Result[unit, TransportError]
+        if to > self.limit then return Err(FlowControlError)
+        if to > self.received then self.received = to
+
+        Ok(())
+    end reach
+
+    // `n` more were consumed.
+    consume(*self, n: u62) = self.consumed += n
+
+    // Whether a new limit is due: less than half the window is left unconsumed.
+    due(self) -> bool = self.limit - self.consumed < self.window / 2
+
+    // Moves the limit to `consumed + window` at `now`, first doubling the window (up to its cap)
+    // when the last renewal was less than two round trips (`rtt`) ago.
+    renew(*self, now: u64, rtt: u64)
+        if self.renewed is Some(t)
+            if now - t < 2 * rtt && self.window < self.cap
+                self.window = if self.window > self.cap / 2 then self.cap else 2 * self.window
+
+        self.renewed = Some(now)
+        self.limit = self.consumed + self.window
+    end renew
+end RecvCredit
+
+// Credit for a window of `window` announced as the first limit, growing to at most `cap` (or
+// `window`, if larger).
+recv_credit(window: u62, cap: u62) -> RecvCredit = RecvCredit(window, if cap > window then cap else window, window, 0, 0, None)

@@ -1,0 +1,791 @@
+module sh.sysl.quic
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.rand.{Rng, rng}
+
+// Streams end to end over the simulator: bulk transfer under loss and reordering, a thousand
+// streams at once, resets and STOP_SENDING, the final-size rules, flow-control and stream-limit
+// violations, and window auto-tuning.
+//
+// **The oracles are the other end and RFC 9000's error codes.** Bytes are compared with what was
+// written, byte for byte; a violation is injected as a frame sealed in a packet of its own, and the
+// code both ends report is the one §§4 and 19 name. Every event either end raises passes through a
+// `Watch`, which fails the test on an event that could not legally come.
+
+private val DELAY: u64 = 10_000
+private val UNTIL: u64 = 10_000_000
+
+// A client and a server on transports `ct` and `st`, connected over links `up` and `down`, with
+// the handshake's events taken.
+private connect(ct: Transport, st: Transport, up: Link, down: Link, seed: u64) -> Sim
+    val k = static_key()
+    val ccfg = client_config(client_tls("hq-interop"), ct).unwrap()
+    val scfg = server_config(server_tls(None), st, k[..]).unwrap()
+    var s = lossy_sim(new_client(ccfg), scfg, DELAY, up, down, seed)
+
+    s.run(UNTIL)
+    assert(s.client.is_established() && s.srv().is_established(), "the handshake completed")
+    events_of(s.client)
+    events_of(s.srv())
+    s
+end connect
+
+private connected() -> Sim = connect(transport(), transport(), perfect_link(), perfect_link(), 1)
+
+// `n` bytes drawn from `seed`.
+private pattern(n: usize, seed: u64) -> Buf[u8]
+    var r = rng(seed, 3)
+    var out: Buf[u8] = buf()
+
+    out.resize(n, 0)
+
+    for i in 0..<n
+        out[i] = u8(r.next_u32() & 0xff)
+
+    out
+end pattern
+
+// Runs the simulator until nothing is pending.
+private settle(s: *Sim) = s.run(s.now + UNTIL)
+
+// -- event legality --------------------------------------------------------------------------------
+
+private val OPENED: u8 = 1
+private val RECV_OVER: u8 = 2
+
+// One end's stream events, checked as they are taken: a peer's stream is announced before any
+// other event for it and in ID order; nothing about a receiving half follows its reset or the
+// read of its end.
+private struct Watch
+    server: bool
+    seen: Map[u64, u8]
+    // The next ID `StreamOpened` must name, per direction.
+    next_opened: [2]u64
+
+    // Takes `c`'s events, checks each, and answers them.
+    take(*self, c: &Connection) -> Buf[Event]
+        val out = events_of(c)
+
+        for e in out.view()
+            self.check(e)
+
+        out
+    end take
+
+    private local(self, id: u64) -> bool = (id & 1 != 0) == self.server
+
+    private check(*self, e: Event)
+        e match
+            StreamOpened(id) ->
+                assert(!self.local(id), s"StreamOpened for ${id}, which this end opened")
+
+                val dir = if id & 2 != 0 then 1 else 0
+
+                assert_eq(id, self.next_opened[dir])
+                self.next_opened[dir] = id + 4
+                self.seen.put(id, OPENED)
+            Readable(id) -> self.receiving(id, "Readable")
+            StreamReset(id, _) ->
+                self.receiving(id, "StreamReset")
+                self.over(id)
+            Writable(id) -> self.known(id, "Writable")
+            StopSending(id, _) -> self.known(id, "StopSending")
+            _ -> ()
+    end check
+
+    private known(self, id: u64, what: string)
+        if !self.local(id) then assert(self.seen.get(id).unwrap_or(0) & OPENED != 0, s"${what} for ${id} before StreamOpened")
+    end known
+
+    private receiving(self, id: u64, what: string)
+        self.known(id, what)
+        assert(self.seen.get(id).unwrap_or(0) & RECV_OVER == 0, s"${what} for ${id} after its receiving half was over")
+    end receiving
+
+    // The application read the end of stream `id`, or its reset.
+    over(*self, id: u64) = self.seen.put(id, self.seen.get(id).unwrap_or(0) | RECV_OVER)
+end Watch
+
+private watch(server: bool) -> Watch = Watch(server, map(), if server then [0, 2] else [1, 3])
+
+// -- bulk transfer ---------------------------------------------------------------------------------
+
+// Sends `total` bytes from the client to the server on one unidirectional stream, the client
+// writing only when `Writable` says there is room and the server reading only when `Readable` says
+// there is something, and compares every byte. Answers the simulator, settled.
+private transfer(s: *Sim, total: usize, seed: u64, limit: u64) -> u64
+    val data = pattern(total, seed)
+    val c = s.client
+    val v = s.srv()
+    var wc = watch(false)
+    var wv = watch(true)
+    val id = c.open_uni().unwrap()
+    var sent: usize = 0
+    var got: usize = 0
+    var can_write = true
+    var fin = false
+    var out = [u8(0); 65536]
+    val start = s.now
+
+    loop
+        if can_write && sent < total
+            c.write(id, data.view()[sent..], true) match
+                Ok(n) ->
+                    sent += n
+                    if sent < total then can_write = false
+                Err(e) ->
+                    assert(e == StreamError.Blocked, s"write: ${e}")
+                    can_write = false
+
+        for e in wc.take(c).view()
+            if e == Event.Writable(id) then can_write = true
+
+        for e in wv.take(v).view()
+            if e != Event.Readable(id) then continue
+
+            loop
+                v.read(id, out[..]) match
+                    Ok(r) ->
+                        assert(out[..<r.len] == data.view()[got..<got + r.len], s"the bytes at ${got} are what was written")
+                        got += r.len
+
+                        if r.fin
+                            fin = true
+                            wv.over(id)
+                            break
+                    Err(e) ->
+                        assert(e == StreamError.Blocked, s"read: ${e}")
+                        break
+            end loop
+        end for
+
+        // What the receiver holds never passes the window it advertised.
+        if v.streams.index.get(id) is Some(i)
+            val r = v.streams.slots[usize(i)].recv
+
+            assert(u64(r.window.len()) <= u64(r.credit.window), "the receive ring is within the window")
+            assert(u64(r.credit.received) <= u64(r.credit.limit), "nothing arrived past the limit")
+
+        if fin then break
+
+        assert(s.step(start + limit), s"the transfer stalled at ${got} of ${total} bytes")
+    end loop
+
+    assert_eq(got, total)
+    settle(s)
+
+    // Both halves are over, so both ends have forgotten the stream.
+    assert(c.streams.index.get(id).is_none() && v.streams.index.get(id).is_none(), "the stream is freed at both ends")
+    s.now - start
+end transfer
+
+@test
+ten_megabytes_under_loss_and_reordering()
+    // 3 % loss, 10 % of datagrams held back 5 ms, 2 ms jitter, each way.
+    val link = Link(3, 10, 5_000, 2_000)
+    var s = connect(transport(), transport(), link, link, 11)
+
+    transfer(&s, 10 * 1024 * 1024, 5, 600_000_000)
+
+    assert(s.client.lost_packets > 0, "the network lost packets")
+
+@test
+a_transfer_on_a_perfect_link()
+    var s = connected()
+
+    transfer(&s, 300_000, 9, 60_000_000)
+
+// -- a thousand streams ----------------------------------------------------------------------------
+
+@test
+a_thousand_concurrent_streams()
+    var t = transport()
+
+    t.initial_max_streams_bidi = 1000
+
+    val link = Link(1, 5, 3_000, 1_000)
+    var s = connect(t, t, link, link, 3)
+    val c = s.client
+    val v = s.srv()
+    var wc = watch(false)
+    var wv = watch(true)
+    val n: u64 = 1000
+    var ids: Buf[u64] = buf()
+
+    // Each stream carries its own number's pattern, and the server answers with it reversed.
+    for k in 0..<n
+        val id = c.open_bidi().unwrap()
+        val body = pattern(usize(500 + k), k)
+
+        ids.push(id)
+        assert_eq(c.write(id, body.view(), true).unwrap(), body.len())
+
+    var request: Map[u64, Buf[u8]] = map()
+    var answered: Map[u64, Buf[u8]] = map()
+    var done: u64 = 0
+    var out = [u8(0); 4096]
+
+    loop
+        for e in wv.take(v).view()
+            if e is Readable(id)
+                var got = request.get(id).unwrap_or(buf())
+
+                loop
+                    v.read(id, out[..]) match
+                        Ok(r) ->
+                            got.extend(out[..<r.len])
+
+                            if r.fin
+                                wv.over(id)
+
+                                var back: Buf[u8] = buf()
+                                var j = got.len()
+
+                                while j > 0
+                                    j -= 1
+                                    back.push(got[j])
+
+                                assert_eq(v.write(id, back.view(), true).unwrap(), back.len())
+                                break
+                        Err(_) -> break
+                end loop
+
+                request.put(id, got)
+        end for
+
+        for e in wc.take(c).view()
+            if e is Readable(id)
+                var got = answered.get(id).unwrap_or(buf())
+
+                loop
+                    c.read(id, out[..]) match
+                        Ok(r) ->
+                            got.extend(out[..<r.len])
+
+                            if r.fin
+                                wc.over(id)
+                                done += 1
+                                break
+                        Err(_) -> break
+                end loop
+
+                answered.put(id, got)
+        end for
+
+        if done == n then break
+
+        assert(s.step(s.now + 60_000_000), s"stalled with ${done} of ${n} streams answered")
+    end loop
+
+    for k in 0..<n
+        val body = pattern(usize(500 + k), k)
+        val back = answered.get(ids[usize(k)]).unwrap()
+
+        assert_eq(back.len(), body.len())
+
+        for j in 0..<body.len()
+            assert(back[j] == body[body.len() - 1 - j], s"stream ${ids[usize(k)]} came back reversed")
+
+    settle(&s)
+    assert_eq(c.streams.index.len(), 0)
+    assert_eq(v.streams.index.len(), 0)
+
+// -- resets and STOP_SENDING -----------------------------------------------------------------------
+
+@test
+a_reset_reaches_the_reader()
+    var s = connected()
+    val c = s.client
+    val v = s.srv()
+    var wv = watch(true)
+    val id = c.open_bidi().unwrap()
+
+    c.write(id, "hello".bytes, false).unwrap()
+    settle(&s)
+    c.reset(id, 9).unwrap()
+    settle(&s)
+
+    val events = wv.take(v)
+
+    assert(events.view().contains(Event.StreamOpened(id)) && events.view().contains(Event.StreamReset(id, 9)), "the server saw the stream and its reset")
+
+    var out = [u8(0); 16]
+
+    assert(v.read(id, out[..]) == Err(StreamError.Reset(9)), "read answers the reset")
+    assert(c.write(id, "more".bytes, false) == Err(StreamError.Finished), "nothing is written after a reset")
+
+    // Data arriving after the reset raises nothing more.
+    inject(&s, true, frames([Frame.Stream(u62(id), 5, "late".bytes, false)][..]).view())
+    settle(&s)
+    wv.take(v)
+    assert(v.is_established(), "late data is no error")
+
+@test
+stop_sending_resets_the_writer()
+    var s = connected()
+    val c = s.client
+    val v = s.srv()
+    var wc = watch(false)
+    var wv = watch(true)
+    val id = c.open_bidi().unwrap()
+
+    c.write(id, "hello".bytes, false).unwrap()
+    settle(&s)
+    wv.take(v)
+    v.stop_sending(id, 5).unwrap()
+    settle(&s)
+
+    assert(wc.take(c).view().contains(Event.StopSending(id, 5)), "the client heard STOP_SENDING")
+    assert(c.write(id, "x".bytes, false) == Err(StreamError.Stopped(5)), "a write after it is refused")
+    assert(wv.take(v).view().contains(Event.StreamReset(id, 5)), "the client reset the stream with the code")
+
+    var out = [u8(0); 16]
+
+    assert(v.read(id, out[..]) == Err(StreamError.Reset(5)), "the server reads the reset")
+
+@test
+the_application_calls_answer_their_errors()
+    var s = connected()
+    val c = s.client
+    var out = [u8(0); 16]
+    val uni = c.open_uni().unwrap()
+
+    assert(c.read(uni, out[..]) == Err(StreamError.WrongDirection), "a send-only stream is not read")
+    assert(c.write(4000, "x".bytes, false) == Err(StreamError.UnknownStream), "a stream never opened")
+    assert(c.write(u64(1) << 62, "x".bytes, false) == Err(StreamError.OutOfRange), "an ID past 2^62")
+    assert(c.reset(uni, u64(1) << 62) == Err(StreamError.OutOfRange), "a code past 2^62")
+
+    c.write(uni, "abc".bytes, true).unwrap()
+    assert(c.write(uni, "d".bytes, false) == Err(StreamError.Finished), "nothing after the FIN")
+
+    // The server's view of the client's unidirectional stream: receive-only.
+    settle(&s)
+    assert(s.srv().write(uni, "x".bytes, false) == Err(StreamError.WrongDirection), "a receive-only stream is not written")
+    assert(c.read(1, out[..]) == Err(StreamError.UnknownStream), "the server's stream 1 was never opened")
+
+@test
+the_last_read_answers_the_fin_alone()
+    var s = connected()
+    val c = s.client
+    val v = s.srv()
+    val id = c.open_uni().unwrap()
+    var out = [u8(0); 3]
+
+    c.write(id, "abc".bytes, false).unwrap()
+    settle(&s)
+    assert(v.read(id, out[..]) == Ok(Read(3, false)), "three bytes, no end yet")
+    assert(v.read(id, out[..]) == Err(StreamError.Blocked), "nothing more yet")
+
+    events_of(v)
+    c.finish(id).unwrap()
+    settle(&s)
+    assert(events_of(v).view().contains(Event.Readable(id)), "the FIN alone makes the stream readable")
+    assert(v.read(id, out[..]) == Ok(Read(0, true)), "the end, with no bytes")
+
+// -- the final size (RFC 9000 §4.5) ----------------------------------------------------------------
+
+// The bytes of `fs`, each written in turn.
+private frames(fs: []const Frame) -> Buf[u8]
+    var store = [u8(0); 1200]
+    var e = encoder(store[..])
+
+    for f in fs
+        assert(f.put(&e), "the frame fits")
+
+    copy_of(e.written())
+end frames
+
+// After the handshake on `s`, injects `fs` from one end and checks both ends closed with `code`.
+private closes(s: *Sim, from_client: bool, fs: []const Frame, code: u64)
+    inject(s, from_client, frames(fs).view())
+    settle(s)
+
+    val at = if from_client then s.srv() else s.client
+    val peer = if from_client then s.client else s.srv()
+    val mine = closed(at)
+    val theirs = closed(peer)
+
+    assert(!mine.by_peer && mine.code == code, s"closed with ${mine.code}, not ${code}")
+    assert(theirs.by_peer && theirs.code == code, s"the peer heard ${theirs.code}")
+end closes
+
+// `closes` on a fresh connection.
+private violation(from_client: bool, fs: []const Frame, code: u64)
+    var s = connected()
+
+    closes(&s, from_client, fs, code)
+end violation
+
+private val FINAL_SIZE_ERROR: u64 = 0x06
+private val FLOW_CONTROL_ERROR: u64 = 0x03
+private val STREAM_LIMIT_ERROR: u64 = 0x04
+private val STREAM_STATE_ERROR: u64 = 0x05
+
+@test
+a_final_size_that_changes_is_a_final_size_error() =
+    violation(true, [Frame.Stream(0, 0, "abc".bytes, true), Frame.Stream(0, 0, "abcd".bytes, true)][..], FINAL_SIZE_ERROR)
+
+@test
+a_final_size_that_shrinks_is_a_final_size_error() =
+    violation(true, [Frame.Stream(0, 0, "abc".bytes, true), Frame.Stream(0, 0, "ab".bytes, true)][..], FINAL_SIZE_ERROR)
+
+@test
+data_past_the_final_size_is_a_final_size_error() =
+    violation(true, [Frame.Stream(0, 0, "abc".bytes, true), Frame.Stream(0, 3, "d".bytes, false)][..], FINAL_SIZE_ERROR)
+
+@test
+a_fin_below_data_received_is_a_final_size_error() =
+    violation(true, [Frame.Stream(0, 0, "abcdef".bytes, false), Frame.Stream(0, 0, "abc".bytes, true)][..], FINAL_SIZE_ERROR)
+
+@test
+a_reset_after_fin_of_another_size_is_a_final_size_error() =
+    violation(true, [Frame.Stream(0, 0, "abc".bytes, true), Frame.ResetStream(0, 7, 5)][..], FINAL_SIZE_ERROR)
+
+@test
+a_reset_below_data_received_is_a_final_size_error() =
+    violation(true, [Frame.Stream(0, 0, "abcdef".bytes, false), Frame.ResetStream(0, 7, 3)][..], FINAL_SIZE_ERROR)
+
+@test
+a_reset_after_fin_of_the_same_size_is_taken()
+    var s = connected()
+    val v = s.srv()
+    var wv = watch(true)
+
+    // The FIN is known but a byte is missing, so the reset still applies.
+    inject(&s, true, frames([Frame.Stream(0, 2, "c".bytes, true), Frame.ResetStream(0, 7, 3)][..]).view())
+    settle(&s)
+
+    assert(v.is_established(), "no error")
+
+    val events = wv.take(v)
+
+    assert(events.view().contains(Event.StreamReset(0, 7)), "the reset is reported")
+    assert(!events.view().contains(Event.Readable(0)), "the gap kept the stream unreadable")
+
+    var out = [u8(0); 4]
+
+    assert(v.read(0, out[..]) == Err(StreamError.Reset(7)), "read answers the reset")
+
+@test
+a_reset_after_all_data_arrived_leaves_the_data()
+    var s = connected()
+    val v = s.srv()
+    var wv = watch(true)
+
+    inject(&s, true, frames([Frame.Stream(0, 0, "abc".bytes, true), Frame.ResetStream(0, 7, 3)][..]).view())
+    settle(&s)
+
+    val events = wv.take(v)
+
+    assert(v.is_established(), "no error")
+    assert(!events.view().contains(Event.StreamReset(0, 7)), "a reset of a stream wholly received is not reported")
+
+    var out = [u8(0); 4]
+
+    assert(v.read(0, out[..]) == Ok(Read(3, true)), "the data is read to its end")
+    assert(out[..<3] == "abc".bytes, "the bytes")
+
+@test
+a_repeated_reset_of_another_size_is_a_final_size_error() =
+    violation(true, [Frame.ResetStream(0, 7, 3), Frame.ResetStream(0, 7, 4)][..], FINAL_SIZE_ERROR)
+
+// -- flow control (RFC 9000 §4.1) ------------------------------------------------------------------
+
+// A transport whose windows are `stream` for every stream and `conn` for the connection.
+private windows(stream: u64, conn: u64) -> Transport
+    var t = transport()
+
+    t.initial_max_stream_data_bidi_local = stream
+    t.initial_max_stream_data_bidi_remote = stream
+    t.initial_max_stream_data_uni = stream
+    t.initial_max_data = conn
+    t
+end windows
+
+private flow(from_client: bool, fs: []const Frame, code: u64)
+    val tight = windows(1000, 2000)
+    var s = connect(tight, tight, perfect_link(), perfect_link(), 1)
+
+    closes(&s, from_client, fs, code)
+end flow
+
+@test
+data_at_the_stream_limit_is_taken()
+    val tight = windows(1000, 2000)
+    var s = connect(tight, tight, perfect_link(), perfect_link(), 1)
+
+    inject(&s, true, frames([Frame.Stream(0, 999, "x".bytes, false)][..]).view())
+    settle(&s)
+    assert(s.srv().is_established(), "the last byte of the window is allowed")
+
+@test
+data_past_a_stream_window_is_a_flow_control_error_client_to_server() =
+    flow(true, [Frame.Stream(0, 1000, "x".bytes, false)][..], FLOW_CONTROL_ERROR)
+
+@test
+data_past_a_stream_window_is_a_flow_control_error_server_to_client() =
+    flow(false, [Frame.Stream(1, 1000, "x".bytes, false)][..], FLOW_CONTROL_ERROR)
+
+@test
+data_past_the_connection_window_is_a_flow_control_error_client_to_server() =
+    // 1000 + 1000 + 2 = 2002 bytes over three streams, each within its own window.
+    flow(true, [Frame.Stream(0, 999, "x".bytes, false), Frame.Stream(4, 998, "xx".bytes, false), Frame.Stream(8, 0, "xx".bytes, false)][..], FLOW_CONTROL_ERROR)
+
+@test
+data_past_the_connection_window_is_a_flow_control_error_server_to_client() =
+    flow(false, [Frame.Stream(1, 999, "x".bytes, false), Frame.Stream(5, 998, "xx".bytes, false), Frame.Stream(9, 0, "xx".bytes, false)][..], FLOW_CONTROL_ERROR)
+
+@test
+the_connection_window_is_taken_to_its_last_byte()
+    val tight = windows(1000, 2000)
+    var s = connect(tight, tight, perfect_link(), perfect_link(), 1)
+
+    inject(&s, true, frames([Frame.Stream(0, 999, "x".bytes, false), Frame.Stream(4, 998, "xx".bytes, false)][..]).view())
+    settle(&s)
+    assert(s.srv().is_established(), "2000 bytes fill the window exactly")
+
+@test
+a_reset_past_the_window_is_a_flow_control_error() = flow(true, [Frame.ResetStream(0, 1, 1001)][..], FLOW_CONTROL_ERROR)
+
+@test
+a_reset_past_the_connection_window_is_a_flow_control_error() =
+    // 1000 unread on each of streams 0 and 4, then a final size of 1 on stream 8: 2001 of a
+    // 2000-byte window.
+    flow(true, [Frame.Stream(0, 999, "x".bytes, false), Frame.Stream(4, 999, "x".bytes, false), Frame.ResetStream(8, 1, 1)][..], FLOW_CONTROL_ERROR)
+
+@test
+a_writer_stops_at_the_window_and_resumes_on_credit()
+    val tight = windows(1000, 2000)
+    var s = connect(tight, tight, perfect_link(), perfect_link(), 1)
+    val c = s.client
+    val v = s.srv()
+    val id = c.open_uni().unwrap()
+    val body = pattern(1500, 2)
+
+    assert_eq(c.write(id, body.view(), false).unwrap(), 1000)
+    assert(c.write(id, body.view()[1000..], false) == Err(StreamError.Blocked), "the window is used up")
+
+    settle(&s)
+
+    // STREAM_DATA_BLOCKED went out at the limit.
+    assert(c.streams.slots[0].send.credit.blocked_at == Some(1000) && !c.streams.slots[0].send.credit.blocked_pending, "STREAM_DATA_BLOCKED was sent")
+
+    var out = [u8(0); 1000]
+
+    assert_eq(v.read(id, out[..]).unwrap().len, 1000)
+    settle(&s)
+    assert(events_of(c).view().contains(Event.Writable(id)), "credit came back")
+    assert_eq(c.write(id, body.view()[1000..], false).unwrap(), 500)
+
+// -- stream limits (RFC 9000 §4.6) -----------------------------------------------------------------
+
+private limits(from_client: bool, fs: []const Frame, code: u64)
+    var t = transport()
+
+    t.initial_max_streams_bidi = 2
+    t.initial_max_streams_uni = 2
+
+    var s = connect(t, t, perfect_link(), perfect_link(), 1)
+
+    closes(&s, from_client, fs, code)
+end limits
+
+@test
+a_stream_past_the_bidi_limit_is_a_stream_limit_error() = limits(true, [Frame.Stream(8, 0, "x".bytes, false)][..], STREAM_LIMIT_ERROR)
+
+@test
+a_stream_past_the_uni_limit_is_a_stream_limit_error() = limits(true, [Frame.Stream(10, 0, "x".bytes, false)][..], STREAM_LIMIT_ERROR)
+
+@test
+a_server_stream_past_the_limit_is_a_stream_limit_error() = limits(false, [Frame.StopSending(9, 0)][..], STREAM_LIMIT_ERROR)
+
+@test
+the_last_stream_within_the_limit_opens_every_one_below()
+    var t = transport()
+
+    t.initial_max_streams_bidi = 2
+
+    var s = connect(t, t, perfect_link(), perfect_link(), 1)
+    var wv = watch(true)
+
+    inject(&s, true, frames([Frame.Stream(4, 0, "x".bytes, false)][..]).view())
+    settle(&s)
+
+    val events = wv.take(s.srv())
+
+    assert(events.len() >= 2 && events[0] == Event.StreamOpened(0) && events[1] == Event.StreamOpened(4), "streams 0 and 4 open, in order")
+
+@test
+streams_blocked_and_max_streams()
+    var t = transport()
+
+    t.initial_max_streams_bidi = 2
+
+    var s = connect(t, t, perfect_link(), perfect_link(), 1)
+    val c = s.client
+    val v = s.srv()
+    val a = c.open_bidi().unwrap()
+
+    c.open_bidi().unwrap()
+    assert(c.open_bidi() == Err(StreamError.Blocked), "the third is past the limit")
+    settle(&s)
+    assert(c.streams.limit_blocked_at[0] == Some(2) && !c.streams.limit_blocked_pending[0], "STREAMS_BLOCKED was sent at 2")
+
+    // Stream `a` ends both ways, which frees it at the server, and the server lets one more open.
+    c.write(a, "q".bytes, true).unwrap()
+    settle(&s)
+
+    var out = [u8(0); 8]
+
+    assert(v.read(a, out[..]) == Ok(Read(1, true)), "the request")
+    v.write(a, "r".bytes, true).unwrap()
+    settle(&s)
+    assert(c.read(a, out[..]) == Ok(Read(1, true)), "the answer")
+    settle(&s)
+
+    assert(events_of(c).view().contains(Event.StreamsAvailable(true)), "MAX_STREAMS arrived")
+    assert_eq(c.open_bidi().unwrap(), 8)
+
+// -- streams in the wrong state (RFC 9000 §19) ------------------------------------------------------
+
+@test
+data_on_this_ends_send_only_stream_is_a_stream_state_error() =
+    // Stream 3 is the server's unidirectional stream: the client cannot send on it.
+    violation(true, [Frame.Stream(3, 0, "x".bytes, false)][..], STREAM_STATE_ERROR)
+
+@test
+max_stream_data_for_a_receive_only_stream_is_a_stream_state_error() =
+    // Stream 2 is the client's unidirectional stream: the server only receives on it.
+    violation(true, [Frame.MaxStreamData(2, 5000)][..], STREAM_STATE_ERROR)
+
+@test
+a_frame_for_a_stream_not_yet_opened_is_a_stream_state_error() =
+    violation(true, [Frame.MaxStreamData(1, 5000)][..], STREAM_STATE_ERROR)
+
+@test
+a_reset_of_a_send_only_stream_is_a_stream_state_error() = violation(false, [Frame.ResetStream(2, 0, 0)][..], STREAM_STATE_ERROR)
+
+@test
+stop_sending_for_a_receive_only_stream_is_a_stream_state_error() = violation(true, [Frame.StopSending(2, 0)][..], STREAM_STATE_ERROR)
+
+@test
+stream_data_blocked_for_a_send_only_stream_is_a_stream_state_error() =
+    violation(true, [Frame.StreamDataBlocked(3, 0)][..], STREAM_STATE_ERROR)
+
+// -- window auto-tuning ----------------------------------------------------------------------------
+
+@test
+the_window_grows_for_a_fast_reader()
+    val small = windows(64 * 1024, 128 * 1024)
+    var s = connect(small, small, perfect_link(), perfect_link(), 1)
+    val v = s.srv()
+    val c = s.client
+    val id = c.open_uni().unwrap()
+    val data = pattern(4 * 1024 * 1024, 4)
+    var sent: usize = 0
+    var grown: u62 = 0
+    var out = [u8(0); 65536]
+
+    for round in 0..<1_000_000
+        assert(round < 999_999, "the transfer never finished")
+
+        if sent < data.len()
+            c.write(id, data.view()[sent..], false) match
+                Ok(n) -> sent += n
+                Err(_) -> ()
+
+        loop
+            v.read(id, out[..]) match
+                Ok(r) -> if r.len == 0 then break
+                Err(_) -> break
+
+        if v.streams.index.get(id) is Some(i)
+            val w = v.streams.slots[usize(i)].recv.credit.window
+
+            if w > grown then grown = w
+
+        if !s.step(s.now + 60_000_000) && sent == data.len() then break
+    end for
+
+    assert(grown > 64 * 1024, s"the stream window grew from 64 KiB, to ${grown}")
+    assert(grown <= MAX_STREAM_WINDOW, "and stayed within its cap")
+    assert(v.streams.recv.window > 128 * 1024 && v.streams.recv.window <= MAX_CONNECTION_WINDOW, "the connection window grew within its cap")
+
+@test
+the_window_stays_for_a_slow_reader()
+    val small = windows(64 * 1024, 128 * 1024)
+    var s = connect(small, small, perfect_link(), perfect_link(), 1)
+    val v = s.srv()
+    val c = s.client
+    val id = c.open_uni().unwrap()
+    val data = pattern(1024 * 1024, 4)
+    var sent: usize = 0
+    var out = [u8(0); 4096]
+    var last_read = s.now
+
+    while sent < data.len()
+        c.write(id, data.view()[sent..], false) match
+            Ok(n) -> sent += n
+            Err(_) -> ()
+
+        // A reader taking 4 KiB every 100 ms, far slower than the 20 ms round trip.
+        if s.now >= last_read + 100_000
+            v.read(id, out[..])
+            last_read = s.now
+
+        if !s.step(s.now + 100_000)
+            s.now += 100_000
+
+        if s.now > 20_000_000 then break
+    end while
+
+    val i = v.streams.index.get(id).unwrap()
+
+    assert_eq(v.streams.slots[usize(i)].recv.credit.window, 64 * 1024)
+
+@test
+auto_tuning_doubles_up_to_the_cap()
+    var r = recv_credit(1000, 3000)
+
+    r.reach(1000).unwrap()
+    r.consume(600)
+    assert(r.due(), "less than half the window is left")
+    r.renew(0, 10_000)
+    assert_eq(r.window, 1000)
+    assert_eq(r.limit, 1600)
+
+    // Renewed again within two round trips: the window doubles, then reaches the cap and stays.
+    r.consume(600)
+    r.renew(19_999, 10_000)
+    assert_eq(r.window, 2000)
+    assert_eq(r.limit, 3200)
+
+    r.consume(1500)
+    r.renew(30_000, 10_000)
+    assert_eq(r.window, 3000)
+
+    r.consume(2000)
+    r.renew(40_000, 10_000)
+    assert_eq(r.window, 3000)
+
+    // Two round trips apart exactly: no growth.
+    var q = recv_credit(1000, 3000)
+
+    q.renew(0, 10_000)
+    q.renew(20_000, 10_000)
+    assert_eq(q.window, 1000)
+
+@test
+credit_is_refused_one_past_the_limit()
+    var r = recv_credit(1000, 1000)
+
+    assert(r.reach(1000).is_ok(), "the limit itself")
+    assert(r.reach(1001) == Err(FlowControlError), "one past it")
+
+    var c = send_credit(10)
+
+    assert(!c.raise(10) && !c.raise(5), "a limit that does not rise is ignored")
+    assert(c.raise(11), "a higher one is taken")
+    assert_eq(c.available(), 11)

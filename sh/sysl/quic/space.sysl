@@ -42,6 +42,17 @@ enum Sent derives Eq, Display
     // An ACK frame whose largest packet number was `largest`: once the peer has it, nothing at or
     // below that needs reporting again (RFC 9000 §13.2.4).
     Ack(largest: u62)
+    // `len` bytes of stream `id` from `offset`, with its FIN when `fin`.
+    Stream(id: u62, offset: u62, len: u32, fin: bool)
+    ResetStream(id: u62)
+    StopSending(id: u62)
+    MaxStreamData(id: u62)
+    // A BLOCKED frame names the limit it was sent at.
+    StreamDataBlocked(id: u62, at: u62)
+    MaxData
+    DataBlocked(at: u62)
+    MaxStreams(bidi: bool)
+    StreamsBlocked(bidi: bool, at: u62)
 end Sent
 
 // One packet this end sent and the peer has not yet acknowledged.

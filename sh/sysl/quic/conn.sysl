@@ -157,6 +157,19 @@ enum Event derives Eq, Display
     Connected
     // HANDSHAKE_DONE seen (client) or sent (server); the Handshake keys are gone.
     HandshakeConfirmed
+    // The peer opened stream `id`, before any other event for it.
+    StreamOpened(id: u64)
+    // Stream `id` has something for `read`: bytes, its end, or its reset. Once per transition: it
+    // fires again only after `read` has taken everything ready.
+    Readable(id: u64)
+    // Stream `id` has room again after a write was cut short.
+    Writable(id: u64)
+    // The peer's RESET_STREAM; no `Readable` follows it.
+    StreamReset(id: u64, code: u64)
+    // The peer asked this end to stop sending on `id`; the stream was reset with its code.
+    StopSending(id: u64, code: u64)
+    // The peer raised a stream limit.
+    StreamsAvailable(bidi: bool)
     Closed(why: Close)
 end Event
 
@@ -232,6 +245,11 @@ struct Connection
     // and how many were.
     private[quic] early: Buf[Early]
     private[quic] early_opened: u64
+
+    // The streams and connection-level flow control (`streams.sysl`).
+    private[quic] streams: Streams
+    // The packet being processed carried stream data that could not be recorded.
+    private[quic] unrecorded: bool
 
     // The time of the call being handled.
     private[quic] clock: u64
@@ -416,7 +434,16 @@ struct Connection
             self.peer_initial_scid = scid
             self.heard_from_peer = true
 
+        self.unrecorded = false
+
         val eliciting = self.process_frames(h.kind, id, packet[opened.start..<opened.end])?
+
+        // Stream data that could not be recorded leaves the packet unacknowledged, as if lost, so
+        // that it comes again; what else it carried bears repeating.
+        if self.unrecorded
+            self.unrecorded = false
+            self.dropped += 1
+            return Ok(())
 
         self.spaces[i].on_received(opened.pn, eliciting, now, self.config.transport.max_ack_delay_ms * 1000)
 
@@ -470,9 +497,18 @@ struct Connection
                     if self.role == Side.Server then return Err(ProtocolViolation)
 
                     self.confirm()
-                // PADDING and PING ask nothing more. Streams, flow control, connection IDs, paths,
-                // tokens and datagrams are not acted on by this version; they are still decoded, so
-                // a malformed one closes the connection.
+                Stream(sid, offset, data, fin) ->
+                    if !self.on_stream(sid, offset, data, fin)? then self.unrecorded = true
+                ResetStream(sid, code, size) -> self.on_reset_stream(sid, code, size)?
+                StopSending(sid, code) -> self.on_stop_sending(sid, code)?
+                MaxData(max) -> self.on_max_data(max)
+                MaxStreamData(sid, max) -> self.on_max_stream_data(sid, max)?
+                MaxStreams(bidi, max) -> self.on_max_streams(bidi, max)
+                StreamDataBlocked(sid, _) -> self.on_stream_data_blocked(sid)?
+                // PADDING, PING, DATA_BLOCKED and STREAMS_BLOCKED ask nothing more: this end renews
+                // credit as the application reads. Connection IDs, paths, tokens and datagrams are
+                // not acted on by this version; they are still decoded, so a malformed one closes
+                // the connection.
                 _ -> ()
 
             if self.phase != Phase.Open then return Ok(eliciting)
@@ -600,7 +636,8 @@ struct Connection
     end wants_to_send
 
     // Whether space `i` has new ack-eliciting data waiting.
-    private has_data(self, i: usize) -> bool = self.spaces[i].crypto_send.has_unsent() || (i == 2 && self.handshake_done_pending)
+    private has_data(self, i: usize) -> bool =
+        self.spaces[i].crypto_send.has_unsent() || (i == 2 && (self.handshake_done_pending || self.has_stream_frames()))
 
     // Writes, seals and records one packet of space `i`. `pad` says the datagram must reach 1200
     // bytes, and becomes so when this packet makes it so; `later` that another space wants to send
@@ -649,6 +686,8 @@ struct Connection
                             eliciting = true
                         None -> break
                 end loop
+
+                if i == 2 && self.put_stream_frames(e, &frames) then eliciting = true
             end if
 
             // A probe with nothing else to carry is a PING.
@@ -754,6 +793,8 @@ private fresh(side: Side, config: &sync Config, tls: &QuicTls, local: Connection
         sent_bytes = 0,
         early = buf(),
         early_opened = 0,
+        streams = streams(config.transport),
+        unrecorded = false,
         clock = 0)
 
     Ok(made)

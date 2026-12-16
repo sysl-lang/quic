@@ -1,0 +1,346 @@
+module sh.sysl.quic
+
+import sysl.buf.{Buf, buf}
+
+// The two halves of a stream (RFC 9000 §3): what this end sends, held until acknowledged, and what
+// it receives, reassembled in a ring the size of the window.
+
+// How many ranges a stream's byte sets hold: holes left by loss in flight, or by reordering on
+// arrival. A receive set at the limit drops the packet that would pass it, as if it were lost.
+val STREAM_RANGES: usize = 4096
+
+// The sending half's states (RFC 9000 §3.1).
+enum SendState derives Eq, Display
+    Ready
+    Send
+    DataSent
+    ResetSent
+    DataRecvd
+    ResetRecvd
+end SendState
+
+// The receiving half's states (RFC 9000 §3.2).
+enum RecvState derives Eq, Display
+    Recv
+    SizeKnown
+    DataRecvd
+    ResetRecvd
+    DataRead
+    ResetRead
+end RecvState
+
+// Where the sending half's FIN is.
+enum FinState derives Eq, Display
+    // The application has not finished the stream.
+    Open
+    // Finished, and the FIN is to be sent, first or again.
+    Unsent
+    Sent
+    Acked
+
+// The sending half of a stream.
+struct SendStream
+    // The bytes from `base` to `written`, unacknowledged; `buffer[head]` is offset `base`.
+    buffer: Buf[u8]
+    head: usize
+    base: u62
+    written: u62
+    // Offsets to send, first or again.
+    pending: RangeSet
+    // Offsets above `base` the peer has acknowledged.
+    acked: RangeSet
+    fin: FinState
+    credit: SendCredit
+    state: SendState
+    // The code of this end's RESET_STREAM, and whether the frame is still to be sent.
+    reset_code: u62
+    reset_pending: bool
+    // A write was refused or cut short by flow control; `Writable` fires when credit returns.
+    blocked: bool
+    // The peer's STOP_SENDING, once it came.
+    stopped: Option[u62]
+
+    // Whether the half is over: everything acknowledged, or the reset was.
+    is_done(self) -> bool = self.state == SendState.DataRecvd || self.state == SendState.ResetRecvd
+
+    // Whether it has a STREAM frame to send.
+    has_data(self) -> bool =
+        (self.state == SendState.Ready || self.state == SendState.Send || self.state == SendState.DataSent) && (!self.pending.is_empty() || self.fin == FinState.Unsent)
+
+    // Takes `data` into the buffer, as much as `room` allows, and answers how much.
+    take(*self, data: []const u8, room: u62) -> usize
+        val n = if u64(data.len) < u64(room) then data.len else usize(room)
+
+        if n == 0 then return 0
+
+        self.buffer.extend(data[..<n])
+        self.pending.insert_widening(self.written, self.written + u62(n) - 1)
+        self.written += u62(n)
+        self.credit.used += u62(n)
+        n
+    end take
+
+    // Writes one STREAM frame of stream `id` into `e`: the lowest bytes still to send, as many as
+    // fit, with the FIN when they reach the end. `None`, and nothing written, when nothing fits.
+    put_frame(*self, e: *Encoder, id: u62) -> Option[Sent]
+        val room = e.remaining()
+
+        if self.pending.is_empty()
+            if self.fin != FinState.Unsent then return None
+            if !put_stream(e, id, self.written, e.out[..<0], true, false) then return None
+
+            self.fin = FinState.Sent
+            self.on_sent()
+            return Some(Sent.Stream(id, self.written, 0, true))
+
+        val r = self.pending.at(0)
+        val want = usize(r.hi - r.lo) + 1
+        // Type, ID, offset and a two-byte length, at most.
+        val overhead = 1 + varint_len(id) + varint_len(r.lo) + 2
+
+        if room <= overhead then return None
+
+        val n = if want < room - overhead then want else room - overhead
+        val end = r.lo + u62(n)
+        val fin = end == self.written && self.fin != FinState.Open && self.fin != FinState.Acked
+        val at = self.head + usize(r.lo - self.base)
+
+        if !put_stream(e, id, r.lo, self.buffer.view()[at..<at + n], fin, false) then return None
+
+        self.pending.remove(r.lo, end - 1)
+
+        if fin then self.fin = FinState.Sent
+
+        self.on_sent()
+        Some(Sent.Stream(id, r.lo, u32(n), fin))
+    end put_frame
+
+    private on_sent(*self)
+        if self.state == SendState.Ready then self.state = SendState.Send
+        if self.state == SendState.Send && self.fin == FinState.Sent && self.pending.is_empty() then self.state = SendState.DataSent
+    end on_sent
+
+    // A STREAM frame carrying `len` bytes from `offset` (and the FIN, if `fin`) was lost: what the
+    // peer has not acknowledged of it is sent again.
+    on_lost(*self, offset: u62, len: u32, fin: bool)
+        if self.state != SendState.Send && self.state != SendState.DataSent then return
+
+        if len > 0
+            val lo = if offset > self.base then offset else self.base
+            val hi = offset + u62(len) - 1
+
+            if lo <= hi
+                self.pending.insert_widening(lo, hi)
+
+                for r in self.acked.view()
+                    if r.lo <= hi && r.hi >= lo then self.pending.remove(r.lo, r.hi)
+
+        if fin && self.fin == FinState.Sent then self.fin = FinState.Unsent
+    end on_lost
+
+    // A STREAM frame carrying `len` bytes from `offset` (and the FIN, if `fin`) was acknowledged:
+    // the buffer gives up what is acknowledged from `base` on.
+    on_acked(*self, offset: u62, len: u32, fin: bool)
+        if self.state == SendState.ResetSent || self.is_done() then return
+
+        if fin then self.fin = FinState.Acked
+
+        if len > 0
+            val lo = if offset > self.base then offset else self.base
+            val hi = offset + u62(len) - 1
+
+            // An acknowledgement that cannot be recorded leaves the bytes to be sent again.
+            if lo <= hi
+                if self.acked.room_for(lo, hi) then self.acked.insert(lo, hi) else self.pending.insert_widening(lo, hi)
+
+        if self.acked.min() == Some(self.base)
+            val first = self.acked.at(0)
+
+            self.acked.remove(first.lo, first.hi)
+            self.head += usize(first.hi + 1 - self.base)
+            self.base = first.hi + 1
+
+            // The acknowledged front goes once it is the larger part of the buffer.
+            if self.head > self.buffer.len() / 2
+                var rest: Buf[u8] = buf()
+
+                rest.extend(self.buffer.view()[self.head..])
+                self.buffer = rest
+                self.head = 0
+
+        if self.fin == FinState.Acked && self.base == self.written then self.state = SendState.DataRecvd
+    end on_acked
+
+    // Abandons what is unsent and unacknowledged: RESET_STREAM goes out with `code`, carrying the
+    // final size. Nothing when the half is already reset or done.
+    reset(*self, code: u62)
+        if self.state == SendState.ResetSent || self.is_done() then return
+
+        self.state = SendState.ResetSent
+        self.reset_code = code
+        self.reset_pending = true
+        self.pending.clear()
+        self.acked.clear()
+        self.buffer.clear()
+        self.head = 0
+        self.base = self.written
+    end reset
+end SendStream
+
+send_stream(limit: u62) -> SendStream =
+    SendStream(buf(), 0, 0, 0, range_set(STREAM_RANGES), range_set(STREAM_RANGES), FinState.Open, send_credit(limit), SendState.Ready, 0, false, false, None)
+
+// The receiving half of a stream.
+struct RecvStream
+    // A ring the size the stream's data has needed, at most the window: offset `o` is at
+    // `o % window.len()`. Grown, doubling, as data arrives further ahead of `read`.
+    window: Buf[u8]
+    // The next offset the application reads.
+    read: u62
+    // The offsets at or above `read` that have arrived.
+    received: RangeSet
+    final_size: Option[u62]
+    credit: RecvCredit
+    state: RecvState
+    // The peer's RESET_STREAM code.
+    reset_code: u62
+    // `Readable` fires on the next arrival: the application has been told nothing it has not read.
+    armed: bool
+    // This end sent STOP_SENDING: what arrives is discarded. The code, and whether the frame is
+    // still to be sent.
+    stop_code: Option[u62]
+    stop_pending: bool
+    // MAX_STREAM_DATA is to be sent, first or again.
+    update_pending: bool
+
+    // Whether the half is over: everything read, or the reset reported.
+    is_done(self) -> bool = self.state == RecvState.DataRead || self.state == RecvState.ResetRead
+
+    // How many bytes `read` can hand over now.
+    ready(self) -> usize =
+        self.received.min() match
+            Some(lo) -> if lo == self.read then usize(self.received.at(0).hi - lo) + 1 else 0
+            None -> 0
+
+    // Whether `read` would answer something: bytes, the end of the stream, or the reset.
+    readable(self) -> bool =
+        self.ready() > 0 || self.state == RecvState.ResetRecvd || (self.final_size == Some(self.read) && self.state != RecvState.DataRead)
+
+    // Checks a frame reaching `end` (with the FIN when `fin`) against the final size (RFC 9000
+    // §4.5): FINAL_SIZE_ERROR for data past a known final size, a final size that changes, or one
+    // below data already received.
+    check_final(self, end: u62, fin: bool) -> Result[unit, TransportError]
+        self.final_size match
+            Some(size) ->
+                if end > size || (fin && end != size) then return Err(FinalSizeError)
+            None ->
+                if fin && end < self.credit.received then return Err(FinalSizeError)
+
+        Ok(())
+    end check_final
+
+    // Stores `data` from `offset`; the FIN with it when `fin`. Flow control and the final size are
+    // checked by the caller. Answers `false`, storing nothing, when recording it would pass the
+    // limit on ranges.
+    store(*self, offset: u62, data: []const u8, fin: bool) -> bool
+        val end = offset + u62(data.len)
+        val fresh = end > self.read && data.len > 0
+        val skip = if offset < self.read then usize(self.read - offset) else 0
+        val lo = offset + u62(skip)
+
+        if fresh && !self.received.room_for(lo, end - 1) then return false
+
+        if fin && self.state == RecvState.Recv
+            self.final_size = Some(end)
+            self.state = RecvState.SizeKnown
+
+        if !fresh
+            self.settle()
+            return true
+
+        // Once STOP_SENDING went, the bytes are counted and dropped.
+        if self.stop_code.is_none()
+            self.fit(usize(end - self.read))
+
+            val size = u64(self.window.len())
+
+            for i in skip..<data.len
+                self.window[usize(u64(offset + u62(i)) % size)] = data[i]
+
+        self.received.insert(lo, end - 1)
+        self.settle()
+        true
+    end store
+
+    // Grows the ring to hold `need` bytes from `read`, keeping what it holds at its offsets.
+    private fit(*self, need: usize)
+        val old = self.window.len()
+
+        if need <= old then return
+
+        var size = if old == 0 then 4096 else old
+
+        while size < need
+            size *= 2
+
+        // Never past the window, which `need` is within.
+        val most = usize(self.credit.window)
+
+        if size > most then size = if need > most then need else most
+
+        var grown: Buf[u8] = buf()
+
+        grown.resize(size, 0)
+
+        for i in 0..<old
+            val o = u64(self.read) + u64(i)
+
+            grown[usize(o % u64(size))] = self.window[usize(o % u64(old))]
+
+        self.window = grown
+    end fit
+
+    // Every byte up to the final size has arrived.
+    private settle(*self)
+        if self.state != RecvState.SizeKnown then return
+
+        val size = self.final_size.unwrap()
+
+        if self.read == size || self.received.covers(self.read, size - 1) then self.state = RecvState.DataRecvd
+    end settle
+
+    // Copies what is ready into `out` and answers how much.
+    take(*self, out: []u8) -> usize
+        val r = self.ready()
+        val n = if r < out.len then r else out.len
+
+        if n == 0 then return 0
+
+        val size = u64(self.window.len())
+
+        for i in 0..<n
+            out[i] = self.window[usize((u64(self.read) + u64(i)) % size)]
+
+        self.received.remove(self.read, self.read + u62(n) - 1)
+        self.read += u62(n)
+        n
+    end take
+
+    // Passes over what is ready without copying it, as after STOP_SENDING, and answers how much.
+    skip_ready(*self) -> u62
+        val n = u62(self.ready())
+
+        if n == 0 then return 0
+
+        self.received.remove(self.read, self.read + n - 1)
+        self.read += n
+        self.window.clear()
+        n
+    end skip_ready
+
+    // Whether everything was read, up to the final size.
+    at_end(self) -> bool = self.final_size == Some(self.read)
+end RecvStream
+
+recv_stream(window: u62) -> RecvStream =
+    RecvStream(buf(), 0, range_set(STREAM_RANGES), None, recv_credit(window, MAX_STREAM_WINDOW), RecvState.Recv, 0, true, None, false, false)

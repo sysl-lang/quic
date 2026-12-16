@@ -251,6 +251,7 @@ impl Connection
             if p.retry_scid.is_some() then return Err(TransportParameterError)
 
         self.peer_params = Some(p)
+        self.on_stream_params(p)
         Ok(())
     end on_peer_params
 end Connection

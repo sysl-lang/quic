@@ -92,32 +92,41 @@ struct Sim
     // `until`.
     run(*self, until: u64)
         for _ in 0..<100_000
-            self.fire()
-            self.flush()
-
-            var next: Option[u64] = None
-
-            if self.flights.len() > 0 then next = Some(self.flights[0].arrives)
-
-            next = earliest(next, self.client.deadline())
-
-            if self.server is Some(s) then next = earliest(next, s.deadline())
-
-            val at = next match
-                Some(t) -> t
-                None -> return
-
-            if at > until then return
-            if at > self.now then self.now = at
-
-            while self.flights.len() > 0 && self.flights[0].arrives <= self.now
-                val f = self.flights.remove(0)
-
-                self.deliver(f.to_server, f.bytes)
-        end for
+            if !self.step(until) then return
 
         assert(false, "the simulation never settled")
     end run
+
+    // One round of `run`: fires the timers that are due, sends what each end has, moves the clock to
+    // the next delivery or deadline and delivers what has arrived. `false`, with nothing delivered,
+    // when nothing is pending or the next thing is past `until`. A test acting as the application
+    // calls it in a loop, reading and writing between rounds.
+    step(*self, until: u64) -> bool
+        self.fire()
+        self.flush()
+
+        var next: Option[u64] = None
+
+        if self.flights.len() > 0 then next = Some(self.flights[0].arrives)
+
+        next = earliest(next, self.client.deadline())
+
+        if self.server is Some(s) then next = earliest(next, s.deadline())
+
+        val at = next match
+            Some(t) -> t
+            None -> return false
+
+        if at > until then return false
+        if at > self.now then self.now = at
+
+        while self.flights.len() > 0 && self.flights[0].arrives <= self.now
+            val f = self.flights.remove(0)
+
+            self.deliver(f.to_server, f.bytes)
+
+        true
+    end step
 
     // Lets each end whose deadline has passed act on it.
     private fire(*self)

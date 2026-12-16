@@ -131,6 +131,31 @@ first_from_server(log: []const Datagram) -> usize
     0
 end first_from_server
 
+// Seals `payload` in a 1-RTT packet from one end of an established connection and delivers it to
+// the other.
+inject(s: *Sim, from_client: bool, payload: []const u8)
+    val from = if from_client then s.client else s.srv()
+    var out = [u8(0); 1500]
+    var e = encoder(out[..<1200])
+    val pn = from.spaces[2].next_pn
+    val m = begin_short(&e, from.remote_cid, false, false, pn, 4).unwrap()
+
+    assert(e.put_bytes(payload), "the payload fits")
+    e.set_limit(1200 - PACKET_TAG_LEN)
+    from.spaces[2].write_keys.unwrap().seal(&e, m, pn).unwrap()
+    from.spaces[2].take_pn()
+    s.deliver(from_client, copy_of(out[..<e.pos]))
+end inject
+
+// The `Closed` event a connection has, which it must have.
+closed(c: &Connection) -> Close
+    for e in events_of(c).view()
+        if e is Closed(why) then return why
+
+    assert(false, "the connection did not close")
+    Close(false, false, 0, "", CloseKind.Error)
+end closed
+
 copy_of(b: []const u8) -> Buf[u8]
     var out: Buf[u8] = buf()
 

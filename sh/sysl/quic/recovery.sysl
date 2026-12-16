@@ -263,6 +263,9 @@ impl Connection
         self.on_lost(i, lost.view())
 
         for p in acked.view()
+            for f in p.frames.view()
+                self.on_stream_frame_acked(f)
+
             if !p.in_flight then continue
 
             self.recovery.bytes_in_flight -= min(self.recovery.bytes_in_flight, u64(p.size))
@@ -314,6 +317,7 @@ impl Connection
                     CryptoData(offset, len) -> self.spaces[i].crypto_send.requeue(offset, len)
                     HandshakeDone -> self.handshake_done_pending = true
                     Ack(_) -> ()
+                    _ -> self.on_stream_frame_lost(f)
         end for
 
         val sent = newest match

@@ -1,0 +1,788 @@
+module sh.sysl.quic
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Deque, Map, deque, map}
+
+// A connection's streams (RFC 9000 §§2–4): the table, ID allocation, the limits on how many each end
+// may open, connection-level flow control, and the order streams send in.
+//
+// **The table** is a slab of slots indexed through a map from stream ID. A slot is freed once both
+// halves are over: everything sent acknowledged (or the reset acknowledged), everything received
+// read (or the reset read). A peer's stream freed gives the peer room for another, announced with
+// MAX_STREAMS once half the limit's window is free again.
+//
+// **Sending order.** Control frames first (flow-control updates, BLOCKED frames, RESET_STREAM,
+// STOP_SENDING), then stream data by urgency, lowest first, one frame per stream in turn within an
+// urgency (RFC 9218's model).
+//
+// **Errors in the peer's frames close the connection** (RFC 9000 §§4, 19): data past a limit is
+// FLOW_CONTROL_ERROR, a final size that changes or that data passes is FINAL_SIZE_ERROR, a stream
+// past the limit is STREAM_LIMIT_ERROR, and a frame for a direction the stream does not have, or for
+// a stream of this end's that it has not opened, is STREAM_STATE_ERROR.
+
+// What `read` answers: how many bytes landed in `out`, and whether they end the stream.
+struct Read derives Eq, Display
+    len: usize
+    fin: bool
+
+// The caller's mistake, or a stream that cannot take the call now.
+enum StreamError derives Eq, Display
+    // Flow control, the stream limit, or no data to read.
+    Blocked
+    UnknownStream
+    // Reading a send-only stream, writing a receive-only one.
+    WrongDirection
+    // Written after the FIN, or after this end reset it.
+    Finished
+    // The peer sent STOP_SENDING with this code.
+    Stopped(code: u64)
+    // The peer sent RESET_STREAM with this code.
+    Reset(code: u64)
+    ConnectionClosed
+    // An ID or code at or above 2^62.
+    OutOfRange
+end StreamError
+
+// One stream: the halves it has, and its place in the sending order.
+struct StreamSlot
+    id: u62
+    live: bool
+    has_send: bool
+    has_recv: bool
+    send: SendStream
+    recv: RecvStream
+    urgency: u8
+    // In its urgency's queue, and in the control list.
+    queued: bool
+    control: bool
+
+// The streams of one urgency with data to send, in turn.
+struct SendQueue
+    urgency: u8
+    slots: Deque[u32]
+
+// Index 0 is bidirectional streams, 1 unidirectional, wherever a pair is kept.
+struct Streams
+    slots: Buf[StreamSlot]
+    index: Map[u64, u32]
+    free: Buf[u32]
+    queues: Buf[SendQueue]
+    control: Buf[u32]
+
+    // How many streams this end has opened, and how many the peer lets it.
+    opened: [2]u62
+    limit: [2]u62
+    // STREAMS_BLOCKED: the limit it was owed at, and whether it is still to be sent.
+    limit_blocked_at: [2]Option[u62]
+    limit_blocked_pending: [2]bool
+
+    // How many streams the peer has opened and has finished with, the limit this end announced,
+    // and the window it keeps that limit ahead of the finished ones by.
+    peer_opened: [2]u62
+    peer_closed: [2]u62
+    peer_limit: [2]u62
+    peer_window: [2]u62
+    peer_limit_pending: [2]bool
+
+    // Connection-level flow control, and whether MAX_DATA is to be sent.
+    send: SendCredit
+    recv: RecvCredit
+    max_data_pending: bool
+
+streams(t: Transport) -> Streams =
+    Streams(
+        slots = buf(),
+        index = map(),
+        free = buf(),
+        queues = buf(),
+        control = buf(),
+        opened = [0, 0],
+        limit = [0, 0],
+        limit_blocked_at = [None, None],
+        limit_blocked_pending = [false, false],
+        peer_opened = [0, 0],
+        peer_closed = [0, 0],
+        peer_limit = [u62(t.initial_max_streams_bidi), u62(t.initial_max_streams_uni)],
+        peer_window = [u62(t.initial_max_streams_bidi), u62(t.initial_max_streams_uni)],
+        peer_limit_pending = [false, false],
+        send = send_credit(0),
+        recv = recv_credit(u62(t.initial_max_data), MAX_CONNECTION_WINDOW),
+        max_data_pending = false)
+
+// Whether stream `id` is unidirectional.
+is_uni(id: u62) -> bool = id & 2 != 0
+
+// Whether stream `id` was opened by the server.
+by_server(id: u62) -> bool = id & 1 != 0
+
+// The direction index of stream `id`: 0 bidirectional, 1 unidirectional.
+private dir_of(id: u62) -> usize = if is_uni(id) then 1 else 0
+
+// The ID of the `n`th stream (from 0) of direction `dir` opened by the server or the client.
+private nth_stream(n: u62, dir: usize, server: bool) -> u62 = (n << 2) | (if dir == 1 then u62(2) else 0) | (if server then u62(1) else 0)
+
+// The `u62` an application's `u64` names, or `None` at or above 2^62.
+private in_range(v: u64) -> Option[u62] = if v > u64(MAX_VARINT) then None else Some(u62(v))
+
+impl Connection
+    // -- the application's calls -----------------------------------------------------------------
+
+    // Opens a bidirectional stream and answers its ID. `Err(Blocked)` at the peer's limit, or before
+    // the peer's transport parameters have arrived.
+    open_bidi(*self) -> Result[u64, StreamError] = self.open(0)
+
+    // Opens a unidirectional (send-only) stream and answers its ID, as `open_bidi`.
+    open_uni(*self) -> Result[u64, StreamError] = self.open(1)
+
+    private open(*self, dir: usize) -> Result[u64, StreamError]
+        if self.phase != Phase.Open then return Err(StreamError.ConnectionClosed)
+        if self.peer_params.is_none() then return Err(StreamError.Blocked)
+
+        val n = self.streams.opened[dir]
+
+        if n >= self.streams.limit[dir]
+            if self.streams.limit_blocked_at[dir] != Some(n)
+                self.streams.limit_blocked_at[dir] = Some(n)
+                self.streams.limit_blocked_pending[dir] = true
+
+            return Err(StreamError.Blocked)
+
+        self.streams.opened[dir] = n + 1
+
+        val id = nth_stream(n, dir, self.role == Side.Server)
+
+        self.add_slot(id)
+        Ok(u64(id))
+    end open
+
+    // Writes `data` to stream `id`, ending the stream after it when `fin`, and answers how many
+    // bytes were taken: as many as flow control allows. Fewer than offered (and `Err(Blocked)` for
+    // none) means `Writable` fires when there is room again; the FIN is taken only with the last
+    // byte.
+    write(*self, id: u64, data: []const u8, fin: bool) -> Result[usize, StreamError]
+        val i = self.app_slot(id, true)?
+        val s = &self.streams.slots[usize(i)].send
+
+        if s.stopped is Some(code) then return Err(StreamError.Stopped(u64(code)))
+        if s.fin != FinState.Open || s.state == SendState.ResetSent || s.state == SendState.ResetRecvd then return Err(StreamError.Finished)
+
+        val stream_room = s.credit.available()
+        val room = if stream_room < self.streams.send.available() then stream_room else self.streams.send.available()
+        val n = s.take(data, room)
+
+        self.streams.send.used += u62(n)
+
+        if n < data.len
+            s.blocked = true
+
+            if stream_room == u62(n) then s.credit.note_blocked() else self.streams.send.note_blocked()
+
+            self.queue_control(i)
+
+        if fin && n == data.len then s.fin = FinState.Unsent
+
+        self.queue_send(i)
+
+        if n == 0 && data.len > 0 then return Err(StreamError.Blocked)
+
+        Ok(n)
+    end write
+
+    // Ends stream `id` after what has been written.
+    finish(*self, id: u64) -> Result[unit, StreamError]
+        self.write(id, [u8(0)][..<0], true)?
+        Ok(())
+    end finish
+
+    // Reads what has arrived in order on stream `id` into `out`. `fin` says the stream ended there.
+    // `Err(Blocked)` when nothing is ready; `Readable` fires when something is. After the peer's
+    // RESET_STREAM, `Err(Reset(code))`.
+    read(*self, id: u64, out: []u8) -> Result[Read, StreamError]
+        val i = self.app_slot(id, false)?
+        val r = &self.streams.slots[usize(i)].recv
+
+        if r.state == RecvState.ResetRecvd || r.state == RecvState.ResetRead
+            val code = u64(r.reset_code)
+
+            r.state = RecvState.ResetRead
+            self.free_if_done(i)
+            return Err(StreamError.Reset(code))
+
+        if r.state == RecvState.DataRead then return Ok(Read(0, true))
+
+        val n = r.take(out)
+
+        if n > 0 then self.consumed(i, u62(n))
+
+        val r2 = &self.streams.slots[usize(i)].recv
+
+        if r2.at_end()
+            r2.state = RecvState.DataRead
+            self.free_if_done(i)
+            return Ok(Read(n, true))
+
+        if r2.ready() == 0 then r2.armed = true
+        if n == 0 then return Err(StreamError.Blocked)
+
+        Ok(Read(n, false))
+    end read
+
+    // Abandons sending on stream `id`: RESET_STREAM goes out with `code`. Nothing more when the
+    // stream is already reset or all its data acknowledged.
+    reset(*self, id: u64, code: u64) -> Result[unit, StreamError]
+        val c = in_range(code).ok_or(StreamError.OutOfRange)?
+        val i = self.app_slot(id, true)?
+
+        self.streams.slots[usize(i)].send.reset(c)
+        self.queue_control(i)
+        Ok(())
+    end reset
+
+    // Asks the peer to stop sending on stream `id` with `code`; what arrives from then on is
+    // discarded. Nothing is sent once the stream's data has all arrived or it was reset.
+    stop_sending(*self, id: u64, code: u64) -> Result[unit, StreamError]
+        val c = in_range(code).ok_or(StreamError.OutOfRange)?
+        val i = self.app_slot(id, false)?
+        val r = &self.streams.slots[usize(i)].recv
+
+        if r.stop_code.is_some() then return Ok(())
+
+        r.stop_code = Some(c)
+
+        if r.state == RecvState.Recv || r.state == RecvState.SizeKnown
+            r.stop_pending = true
+            self.queue_control(i)
+
+        self.discard_ready(i)
+        Ok(())
+    end stop_sending
+
+    // Gives stream `id` an urgency: lower sends sooner, equal ones take turns. Every stream starts
+    // at 0.
+    prioritize(*self, id: u64, urgency: u8) -> Result[unit, StreamError]
+        val i = self.app_slot(id, true)?
+
+        // A stream already queued finishes its turn at the old urgency.
+        self.streams.slots[usize(i)].urgency = urgency
+        Ok(())
+    end prioritize
+
+    // The slot of stream `id` for an application call: `sending` for a call on the sending half.
+    private app_slot(*self, id: u64, sending: bool) -> Result[u32, StreamError]
+        val sid = in_range(id).ok_or(StreamError.OutOfRange)?
+
+        if self.phase != Phase.Open then return Err(StreamError.ConnectionClosed)
+
+        val i = self.streams.index.get(u64(sid)).ok_or(StreamError.UnknownStream)?
+        val slot = &self.streams.slots[usize(i)]
+
+        if sending && !slot.has_send then return Err(StreamError.WrongDirection)
+        if !sending && !slot.has_recv then return Err(StreamError.WrongDirection)
+
+        Ok(i)
+    end app_slot
+
+    // -- the table -------------------------------------------------------------------------------
+
+    // Whether stream `id` was opened by this end.
+    private[quic] is_local(self, id: u62) -> bool = by_server(id) == (self.role == Side.Server)
+
+    // A new slot for stream `id`, with the halves its direction gives and their initial limits
+    // (RFC 9000 §18.2).
+    private add_slot(*self, id: u62) -> u32
+        val t = self.config.transport
+        val p = self.peer_params.unwrap_or(default_params())
+        val local = self.is_local(id)
+        val uni = is_uni(id)
+
+        val send_limit =
+            if uni then p.initial_max_stream_data_uni
+            elif local then p.initial_max_stream_data_bidi_remote
+            else p.initial_max_stream_data_bidi_local
+
+        val window =
+            if uni then u62(t.initial_max_stream_data_uni)
+            elif local then u62(t.initial_max_stream_data_bidi_local)
+            else u62(t.initial_max_stream_data_bidi_remote)
+
+        val slot = StreamSlot(id, true, !uni || local, !uni || !local, send_stream(send_limit), recv_stream(window), 0, false, false)
+
+        val i = self.streams.free.pop() match
+            Some(f) ->
+                self.streams.slots[usize(f)] = slot
+                f
+            None ->
+                self.streams.slots.push(slot)
+                u32(self.streams.slots.len() - 1)
+
+        self.streams.index.put(u64(id), i)
+        i
+    end add_slot
+
+    // The slot of stream `id` that a peer's frame names, opening the peer's streams up to it
+    // (RFC 9000 §3.2); `None` for a stream already finished with. `sending` says the frame is about
+    // this end's sending half (MAX_STREAM_DATA, STOP_SENDING, STREAM_DATA_BLOCKED), otherwise its
+    // receiving half.
+    private frame_slot(*self, id: u62, sending: bool) -> Result[Option[u32], TransportError]
+        val local = self.is_local(id)
+
+        // A unidirectional stream has one half: this end's sending half if it opened it.
+        if is_uni(id) && local != sending then return Err(StreamStateError)
+
+        val dir = dir_of(id)
+        val n = id >> 2
+
+        if local
+            if n >= self.streams.opened[dir] then return Err(StreamStateError)
+
+            return Ok(self.streams.index.get(u64(id)))
+
+        if n >= self.streams.peer_opened[dir]
+            if n >= self.streams.peer_limit[dir] then return Err(StreamLimitError)
+
+            for k in self.streams.peer_opened[dir]..n + 1
+                val sid = nth_stream(k, dir, self.role == Side.Client)
+
+                self.add_slot(sid)
+                self.events.push(Event.StreamOpened(u64(sid)))
+
+            self.streams.peer_opened[dir] = n + 1
+
+        Ok(self.streams.index.get(u64(id)))
+    end frame_slot
+
+    // Frees slot `i` once both its halves are over. A peer's stream freed makes room for another,
+    // announced once half the window has come free.
+    private free_if_done(*self, i: u32)
+        val slot = &self.streams.slots[usize(i)]
+
+        if !slot.live then return
+        if slot.has_send && !slot.send.is_done() then return
+        if slot.has_recv && !slot.recv.is_done() then return
+
+        val id = slot.id
+
+        slot.live = false
+        slot.send = send_stream(0)
+        slot.recv = recv_stream(0)
+        self.streams.index.remove(u64(id))
+        self.streams.free.push(i)
+
+        if self.is_local(id) then return
+
+        val dir = dir_of(id)
+
+        self.streams.peer_closed[dir] += 1
+
+        val due = self.streams.peer_closed[dir] + self.streams.peer_window[dir]
+
+        if due - self.streams.peer_limit[dir] >= (self.streams.peer_window[dir] + 1) / 2
+            self.streams.peer_limit[dir] = due
+            self.streams.peer_limit_pending[dir] = true
+    end free_if_done
+
+    // Puts slot `i` in its urgency's queue if it has data to send and is not there already.
+    private queue_send(*self, i: u32)
+        val slot = &self.streams.slots[usize(i)]
+
+        if slot.queued || !slot.send.has_data() then return
+
+        slot.queued = true
+
+        val urgency = slot.urgency
+        var at: usize = 0
+
+        while at < self.streams.queues.len() && self.streams.queues[at].urgency < urgency
+            at += 1
+
+        if at == self.streams.queues.len() || self.streams.queues[at].urgency != urgency
+            self.streams.queues.insert(at, SendQueue(urgency, deque()))
+
+        self.streams.queues[at].slots.push_back(i)
+    end queue_send
+
+    private queue_control(*self, i: u32)
+        if self.streams.slots[usize(i)].control then return
+
+        self.streams.slots[usize(i)].control = true
+        self.streams.control.push(i)
+    end queue_control
+
+    // The application consumed `n` bytes of slot `i`: credit is renewed when due.
+    private consumed(*self, i: u32, n: u62)
+        val now = self.clock
+        val rtt = self.recovery.rtt.smoothed
+        val r = &self.streams.slots[usize(i)].recv
+
+        r.credit.consume(n)
+
+        // A stream whose final size is known needs no more credit.
+        if r.state == RecvState.Recv && r.credit.due()
+            r.credit.renew(now, rtt)
+            r.update_pending = true
+            self.queue_control(i)
+
+        self.streams.recv.consume(n)
+
+        if self.streams.recv.due()
+            self.streams.recv.renew(now, rtt)
+            self.max_data_pending_set()
+    end consumed
+
+    private max_data_pending_set(*self) = self.streams.max_data_pending = true
+
+    // After STOP_SENDING: what has arrived in order is dropped unread and its credit returned.
+    private discard_ready(*self, i: u32)
+        val n = self.streams.slots[usize(i)].recv.skip_ready()
+
+        if n > 0 then self.consumed(i, n)
+    end discard_ready
+
+    // -- the peer's frames -----------------------------------------------------------------------
+
+    // STREAM (RFC 9000 §19.8). `false` when the data could not be recorded: the packet is then
+    // dropped unacknowledged, to come again.
+    private[quic] on_stream(*self, id: u62, offset: u62, data: []const u8, fin: bool) -> Result[bool, TransportError]
+        val i = self.frame_slot(id, false)? match
+            Some(i) -> i
+            None -> return Ok(true)
+
+        val r = &self.streams.slots[usize(i)].recv
+
+        if r.state == RecvState.ResetRecvd || r.state == RecvState.ResetRead then return Ok(true)
+
+        val end = offset + u62(data.len)
+
+        r.check_final(end, fin)?
+
+        val before = r.credit.received
+
+        r.credit.reach(end)?
+
+        if end > before then self.streams.recv.reach(self.streams.recv.received + (end - before))?
+
+        val r2 = &self.streams.slots[usize(i)].recv
+
+        if r2.state == RecvState.DataRecvd || r2.state == RecvState.DataRead then return Ok(true)
+        if !r2.store(offset, data, fin) then return Ok(false)
+
+        if r2.stop_code.is_some() then self.discard_ready(i)
+
+        self.announce_readable(i)
+        Ok(true)
+    end on_stream
+
+    // `Readable` for slot `i` when something can be read and the application has not been told.
+    private announce_readable(*self, i: u32)
+        val slot = &self.streams.slots[usize(i)]
+
+        if !slot.recv.armed || !slot.recv.readable() then return
+
+        slot.recv.armed = false
+        self.events.push(Event.Readable(u64(slot.id)))
+    end announce_readable
+
+    // RESET_STREAM (RFC 9000 §19.4): the final size is checked as a FIN's would be, and counts
+    // against flow control; what was not read is discarded and its credit returned.
+    private[quic] on_reset_stream(*self, id: u62, code: u62, final_size: u62) -> Result[unit, TransportError]
+        val i = self.frame_slot(id, false)? match
+            Some(i) -> i
+            None -> return Ok(())
+
+        val r = &self.streams.slots[usize(i)].recv
+
+        r.check_final(final_size, true)?
+
+        val before = r.credit.received
+
+        r.credit.reach(final_size)?
+
+        if final_size > before then self.streams.recv.reach(self.streams.recv.received + (final_size - before))?
+
+        val r2 = &self.streams.slots[usize(i)].recv
+
+        if r2.state != RecvState.Recv && r2.state != RecvState.SizeKnown then return Ok(())
+
+        // The connection's credit for what will now never be read comes back.
+        val unread = final_size - r2.read
+
+        r2.state = RecvState.ResetRecvd
+        r2.reset_code = code
+        r2.final_size = Some(final_size)
+        r2.stop_pending = false
+        r2.update_pending = false
+        r2.received.clear()
+        r2.window.clear()
+        r2.armed = false
+
+        self.streams.recv.consume(unread)
+
+        if self.streams.recv.due()
+            self.streams.recv.renew(self.clock, self.recovery.rtt.smoothed)
+            self.max_data_pending_set()
+
+        self.events.push(Event.StreamReset(u64(id), u64(code)))
+        Ok(())
+    end on_reset_stream
+
+    // STOP_SENDING (RFC 9000 §19.5): the sending half is reset with the peer's code (§3.5).
+    private[quic] on_stop_sending(*self, id: u62, code: u62) -> Result[unit, TransportError]
+        val i = self.frame_slot(id, true)? match
+            Some(i) -> i
+            None -> return Ok(())
+
+        val s = &self.streams.slots[usize(i)].send
+
+        if s.stopped.is_some() || s.is_done() || s.state == SendState.ResetSent then return Ok(())
+
+        s.stopped = Some(code)
+        s.reset(code)
+        self.queue_control(i)
+        self.events.push(Event.StopSending(u64(id), u64(code)))
+        Ok(())
+    end on_stop_sending
+
+    // MAX_STREAM_DATA (RFC 9000 §19.10).
+    private[quic] on_max_stream_data(*self, id: u62, max: u62) -> Result[unit, TransportError]
+        val i = self.frame_slot(id, true)? match
+            Some(i) -> i
+            None -> return Ok(())
+
+        if self.streams.slots[usize(i)].send.credit.raise(max) then self.announce_writable(i)
+
+        Ok(())
+    end on_max_stream_data
+
+    // STREAM_DATA_BLOCKED (RFC 9000 §19.13): only checked; this end renews credit as the
+    // application reads.
+    private[quic] on_stream_data_blocked(*self, id: u62) -> Result[unit, TransportError]
+        self.frame_slot(id, false)?
+        Ok(())
+    end on_stream_data_blocked
+
+    // MAX_DATA (RFC 9000 §19.9).
+    private[quic] on_max_data(*self, max: u62)
+        if !self.streams.send.raise(max) then return
+
+        for i in 0..<self.streams.slots.len()
+            if self.streams.slots[i].live then self.announce_writable(u32(i))
+    end on_max_data
+
+    // MAX_STREAMS (RFC 9000 §19.11).
+    private[quic] on_max_streams(*self, bidi: bool, max: u62)
+        val dir = if bidi then 0 else 1
+
+        if max <= self.streams.limit[dir] then return
+
+        self.streams.limit[dir] = max
+        self.events.push(Event.StreamsAvailable(bidi))
+    end on_max_streams
+
+    // `Writable` for slot `i` when a write was cut short and both credits now leave room.
+    private announce_writable(*self, i: u32)
+        val slot = &self.streams.slots[usize(i)]
+
+        if !slot.has_send || !slot.send.blocked || slot.send.stopped.is_some() then return
+        if slot.send.credit.available() == 0 || self.streams.send.available() == 0 then return
+
+        slot.send.blocked = false
+        self.events.push(Event.Writable(u64(slot.id)))
+    end announce_writable
+
+    // The peer's transport parameters arrived: this end's limits on what it sends.
+    private[quic] on_stream_params(*self, p: TransportParams)
+        self.streams.limit = [p.initial_max_streams_bidi, p.initial_max_streams_uni]
+        self.streams.send = send_credit(p.initial_max_data)
+    end on_stream_params
+
+    // -- sending ---------------------------------------------------------------------------------
+
+    // Whether anything of the streams' is waiting to be sent.
+    private[quic] has_stream_frames(self) -> bool
+        if !self.handshake_complete then return false
+
+        val st = self.streams
+
+        st.max_data_pending || st.send.blocked_pending || st.peer_limit_pending[0] || st.peer_limit_pending[1] || st.limit_blocked_pending[0] || st.limit_blocked_pending[1] || st.control.len() > 0 || st.queues.len() > 0
+    end has_stream_frames
+
+    // Writes the streams' frames into `e` as they fit, control first, recording each in `frames`.
+    // Answers whether it wrote any.
+    private[quic] put_stream_frames(*self, e: *Encoder, frames: *Buf[Sent]) -> bool
+        if !self.handshake_complete then return false
+
+        val before = frames.len()
+
+        self.put_connection_control(e, frames)
+        self.put_stream_control(e, frames)
+        self.put_stream_data(e, frames)
+        frames.len() > before
+    end put_stream_frames
+
+    private put_connection_control(*self, e: *Encoder, frames: *Buf[Sent])
+        if self.streams.max_data_pending && Frame.MaxData(self.streams.recv.limit).put(e)
+            self.streams.max_data_pending = false
+            frames.push(Sent.MaxData)
+
+        if self.streams.send.blocked_pending && Frame.DataBlocked(self.streams.send.limit).put(e)
+            self.streams.send.blocked_pending = false
+            frames.push(Sent.DataBlocked(self.streams.send.limit))
+
+        for dir in 0..<2
+            val bidi = dir == 0
+
+            if self.streams.peer_limit_pending[dir] && Frame.MaxStreams(bidi, self.streams.peer_limit[dir]).put(e)
+                self.streams.peer_limit_pending[dir] = false
+                frames.push(Sent.MaxStreams(bidi))
+
+            if self.streams.limit_blocked_pending[dir] && Frame.StreamsBlocked(bidi, self.streams.limit[dir]).put(e)
+                self.streams.limit_blocked_pending[dir] = false
+                frames.push(Sent.StreamsBlocked(bidi, self.streams.limit[dir]))
+        end for
+    end put_connection_control
+
+    // Each slot in the control list writes what it owes; a slot whose frames did not all fit stays.
+    private put_stream_control(*self, e: *Encoder, frames: *Buf[Sent])
+        var k: usize = 0
+
+        while k < self.streams.control.len()
+            val i = self.streams.control[k]
+            val slot = &self.streams.slots[usize(i)]
+
+            if !slot.live || self.put_control_of(e, i, frames)
+                slot.control = false
+                self.streams.control.remove(k)
+            else
+                k += 1
+        end while
+    end put_stream_control
+
+    // Writes the control frames slot `i` owes; `true` when it owes nothing more.
+    private put_control_of(*self, e: *Encoder, i: u32, frames: *Buf[Sent]) -> bool
+        val slot = &self.streams.slots[usize(i)]
+        val id = slot.id
+        val s = &slot.send
+        val r = &slot.recv
+
+        if s.reset_pending && Frame.ResetStream(id, s.reset_code, s.written).put(e)
+            s.reset_pending = false
+            frames.push(Sent.ResetStream(id))
+
+        if s.credit.blocked_pending && s.state != SendState.ResetSent && Frame.StreamDataBlocked(id, s.credit.limit).put(e)
+            s.credit.blocked_pending = false
+            frames.push(Sent.StreamDataBlocked(id, s.credit.limit))
+
+        if r.stop_pending && Frame.StopSending(id, r.stop_code.unwrap_or(0)).put(e)
+            r.stop_pending = false
+            frames.push(Sent.StopSending(id))
+
+        if r.update_pending && Frame.MaxStreamData(id, r.credit.limit).put(e)
+            r.update_pending = false
+            frames.push(Sent.MaxStreamData(id))
+
+        !s.reset_pending && !(s.credit.blocked_pending && s.state != SendState.ResetSent) && !r.stop_pending && !r.update_pending
+    end put_control_of
+
+    // Stream data, lowest urgency first, one frame per stream in turn, until nothing fits.
+    private put_stream_data(*self, e: *Encoder, frames: *Buf[Sent])
+        while self.streams.queues.len() > 0
+            val q = self.streams.queues[0]
+
+            val i = q.slots.pop_front() match
+                Some(i) -> i
+                None ->
+                    self.streams.queues.remove(0)
+                    continue
+
+            val slot = &self.streams.slots[usize(i)]
+
+            if !slot.live || !slot.queued
+                continue
+
+            slot.queued = false
+
+            if !slot.send.has_data() then continue
+
+            val sent = slot.send.put_frame(e, slot.id) match
+                Some(f) -> f
+                None ->
+                    // Nothing fitted: it keeps its turn for the next packet.
+                    slot.queued = true
+                    q.slots.push_front(i)
+                    return
+
+            frames.push(sent)
+            self.queue_send(i)
+        end while
+    end put_stream_data
+
+    // -- what became of what was sent --------------------------------------------------------------
+
+    // A frame of the streams' was lost: what it carried is sent again if still wanted.
+    private[quic] on_stream_frame_lost(*self, f: Sent)
+        f match
+            Stream(id, offset, len, fin) ->
+                val i = self.streams.index.get(u64(id)) match
+                    Some(i) -> i
+                    None -> return
+
+                self.streams.slots[usize(i)].send.on_lost(offset, len, fin)
+                self.queue_send(i)
+            ResetStream(id) ->
+                self.with_slot(id) match
+                    Some(i) ->
+                        self.streams.slots[usize(i)].send.reset_pending = true
+                        self.queue_control(i)
+                    None -> ()
+            StopSending(id) ->
+                self.with_slot(id) match
+                    Some(i) ->
+                        val r = &self.streams.slots[usize(i)].recv
+
+                        if r.state == RecvState.Recv || r.state == RecvState.SizeKnown
+                            r.stop_pending = true
+                            self.queue_control(i)
+                    None -> ()
+            MaxStreamData(id) ->
+                self.with_slot(id) match
+                    Some(i) ->
+                        if self.streams.slots[usize(i)].recv.state == RecvState.Recv
+                            self.streams.slots[usize(i)].recv.update_pending = true
+                            self.queue_control(i)
+                    None -> ()
+            StreamDataBlocked(id, at) ->
+                self.with_slot(id) match
+                    Some(i) ->
+                        self.streams.slots[usize(i)].send.credit.blocked_lost(at)
+                        self.queue_control(i)
+                    None -> ()
+            MaxData -> self.streams.max_data_pending = true
+            DataBlocked(at) -> self.streams.send.blocked_lost(at)
+            MaxStreams(bidi) -> self.streams.peer_limit_pending[if bidi then 0 else 1] = true
+            StreamsBlocked(bidi, at) ->
+                val dir = if bidi then 0 else 1
+
+                if self.streams.limit[dir] == at then self.streams.limit_blocked_pending[dir] = true
+            _ -> ()
+    end on_stream_frame_lost
+
+    // A frame of the streams' was acknowledged.
+    private[quic] on_stream_frame_acked(*self, f: Sent)
+        f match
+            Stream(id, offset, len, fin) ->
+                self.with_slot(id) match
+                    Some(i) ->
+                        self.streams.slots[usize(i)].send.on_acked(offset, len, fin)
+                        self.free_if_done(i)
+                    None -> ()
+            ResetStream(id) ->
+                self.with_slot(id) match
+                    Some(i) ->
+                        self.streams.slots[usize(i)].send.state = SendState.ResetRecvd
+                        self.free_if_done(i)
+                    None -> ()
+            _ -> ()
+    end on_stream_frame_acked
+
+    private with_slot(self, id: u62) -> Option[u32] = self.streams.index.get(u64(id))
+end Connection

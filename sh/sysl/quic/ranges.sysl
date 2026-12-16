@@ -89,6 +89,32 @@ struct RangeSet
 
     insert_one(*self, v: u62) -> bool = self.insert(v, v)
 
+    // Whether `[lo, hi]` can be inserted without a range being dropped for the limit: there is room
+    // for another range, or it overlaps or touches one already there.
+    room_for(self, lo: u62, hi: u62) -> bool
+        if self.len() < self.limit || lo > hi then return true
+
+        val i = self.first_touching(lo)
+
+        i < self.len() && touches_from_above(self.ranges[i].lo, hi)
+    end room_for
+
+    // Inserts `[lo, hi]`, widened when the set is full so that it joins a neighbour instead of a
+    // range being dropped. For a set where holding too much is harmless and losing a range is not —
+    // the bytes still to send.
+    insert_widening(*self, lo: u62, hi: u62)
+        if self.room_for(lo, hi)
+            self.insert(lo, hi)
+            return
+
+        val i = self.first_touching(lo)
+
+        if i < self.len()
+            self.insert(lo, if hi > self.ranges[i].lo then hi else self.ranges[i].lo)
+        else
+            self.insert(self.ranges[self.len() - 1].hi, hi)
+    end insert_widening
+
     // Takes `[lo, hi]` out (nothing when `lo > hi`), splitting a range it falls inside. Answers
     // whether anything was removed.
     remove(*self, lo: u62, hi: u62) -> bool

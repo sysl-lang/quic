@@ -10,7 +10,7 @@ import sysl.buf.{Buf, buf}
 val STREAM_RANGES: usize = 4096
 
 // The sending half's states (RFC 9000 §3.1).
-enum SendState derives Eq, Display
+enum SendState derives Display
     Ready
     Send
     DataSent
@@ -20,7 +20,7 @@ enum SendState derives Eq, Display
 end SendState
 
 // The receiving half's states (RFC 9000 §3.2).
-enum RecvState derives Eq, Display
+enum RecvState derives Display
     Recv
     SizeKnown
     DataRecvd
@@ -30,7 +30,7 @@ enum RecvState derives Eq, Display
 end RecvState
 
 // Where the sending half's FIN is.
-enum FinState derives Eq, Display
+enum FinState derives Display
     // The application has not finished the stream.
     Open
     // Finished, and the FIN is to be sent, first or again.

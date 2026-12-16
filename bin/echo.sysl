@@ -485,6 +485,7 @@ private serve(port: u16) -> int
             return 1
 
     println("echo: listening on", server.at.port())
+    flush()
 
     var echoer = Echoer(buf(), None, 0)
 

@@ -29,7 +29,7 @@ val MAX_RESET_LEN: usize = 43
 val RESETS_PER_SECOND: u32 = 32
 
 // The ECN codepoint of a datagram (RFC 3168), as received or to send.
-enum Ecn derives Eq, Display
+enum Ecn derives Display
     NotEct
     Ect1
     Ect0

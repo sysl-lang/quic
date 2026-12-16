@@ -207,7 +207,7 @@ private[quic] enum Phase derives Display
 end Phase
 
 // Why sending a DATAGRAM frame was refused.
-enum DatagramError derives Eq, Display
+enum DatagramError derives Display
     // The peer does not take DATAGRAM frames, or has not said yet.
     Disabled
     // Larger than the peer takes, or than a packet holds.

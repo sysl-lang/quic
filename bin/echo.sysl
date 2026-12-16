@@ -11,7 +11,10 @@
 import sh.sysl.openssl.{client, server}
 import sh.sysl.quic.{Close, Connection, Ecn, Endpoint, Event, StreamError, Transport, client_config, endpoint, fill_random, server_config, transport}
 import sysl.buf.{Buf, buf}
-import sysl.fs.IoError
+import sysl.fs.{IoError, make_temp_dir, remove_dir_all}
+import sysl.io.fd_reader
+import sysl.io.wait.{Interest, ready}
+import sysl.process.{Status, Stdio, pipe, spawn}
 import sysl.net.{Address, Family, UdpSocket, ipv4, ipv6, udp_socket, would_block}
 import sysl.text.{from_utf8_lossy, parse_int}
 import sysl.time.{millis, monotonic, sleep}
@@ -685,3 +688,44 @@ ipv6_address_bytes()
     assert(address_of(b[..]) == a, "the same address back")
     assert(address_bytes(ipv6([0; 8], 1)) != address_bytes(ipv4(0, 0, 0, 0, 1)), "the family is in the bytes")
 end ipv6_address_bytes
+
+// Everything `server` has written to `fd` once `needle` is in it, or what arrived by `limit_ms`.
+private heard(fd: int, needle: string, limit_ms: int) -> string
+    var r = fd_reader(fd)
+    var got = ""
+    val deadline = monotonic().us + i64(limit_ms) * 1000
+
+    loop
+        if got.contains(needle) || monotonic().us >= deadline then return got
+
+        if ready(fd, Interest.Readable, 100.ms).unwrap()
+            var chunk: [256]u8
+            val n = r.read(chunk[..])
+
+            if n.len == 0 then return got
+
+            got = got + from_utf8_lossy(n)
+end heard
+
+@test("the server's listening line reaches a pipe before the server exits")
+listening_line_reaches_a_pipe()
+    val dir = make_temp_dir("quic-echo").unwrap()
+    val exe = dir + "/echo"
+
+    val build = spawn("sysl", ["build", "-o", exe, "."], timeout = 300000).unwrap()
+
+    assert_eq(build.wait().unwrap(), Status.Exited(0))
+
+    val (r, w) = pipe().unwrap()
+    val server = spawn(exe, ["server"], timeout = 20000, stdout = Stdio.ToFile(w)).unwrap()
+    var out = w
+
+    out.close().unwrap()
+
+    val text = heard(r.fd().unwrap(), "\n", 5000)
+
+    server.kill(9).unwrap()
+    server.wait().unwrap()
+    remove_dir_all(dir).unwrap()
+    assert(text.starts_with("echo: listening on "), s"the line arrived within 5 s, got: '$text'")
+end listening_line_reaches_a_pipe

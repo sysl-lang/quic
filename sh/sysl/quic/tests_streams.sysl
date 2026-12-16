@@ -791,7 +791,7 @@ the_window_stays_for_a_slow_reader()
 
         // A reader taking 4 KiB every 100 ms, far slower than the 20 ms round trip.
         if s.now >= last_read + 100_000
-            v.read(id, out[..])
+            _ = v.read(id, out[..])
             last_read = s.now
 
         if !s.step(s.now + 100_000)

@@ -1,0 +1,394 @@
+module sh.sysl.quic
+
+// Packet protection (RFC 9001 §5): the Initial secrets a client's first Destination Connection ID
+// makes, the key, IV and header-protection key of every encryption level, sealing and opening a
+// packet with header protection applied and removed around the AEAD, key update (§6), and the Retry
+// integrity tag (§5.8).
+//
+// **Protecting and unprotecting a packet allocate nothing.** Both work in place on the caller's
+// datagram: the nonce and the header-protection mask are built in local arrays, and the AEAD and HP
+// contexts were keyed once, when the keys were derived. Deriving keys and the Retry tag allocate,
+// which happens a handful of times per connection.
+
+import sh.sysl.openssl.{Suite, Aead, Digest, AeadKey, HpKey, Error, aead_key, hp_key, aead_seal, hkdf_extract, hkdf_expand_label, wipe, equal, HP_SAMPLE_LEN, HP_MASK_LEN, AEAD_TAG_LEN}
+import sysl.buf.{Buf, buf}
+
+// The AEAD tag every QUIC packet ends with: 16 bytes for each of the three suites.
+val PACKET_TAG_LEN: usize = 16
+
+// The IV, and so the nonce, of every suite (RFC 9001 §5.3).
+val PACKET_IV_LEN: usize = 12
+
+// Header protection samples 16 bytes that start this far past the packet number's first byte, as
+// though the packet number were 4 bytes long (RFC 9001 §5.4.2).
+private val SAMPLE_OFFSET: usize = 4
+
+// The salt QUIC version 1 extracts the Initial secret with (RFC 9001 §5.2).
+private val INITIAL_SALT_V1: [20]u8 = [0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a]
+
+// The fixed AES-128-GCM key and nonce of version 1's Retry integrity tag (RFC 9001 §5.8).
+private val RETRY_KEY_V1: [16]u8 = [0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e]
+private val RETRY_NONCE_V1: [12]u8 = [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb]
+
+// Why a packet could not be protected. Each is the sender's mistake or OpenSSL failing; a packet
+// that does not unprotect is not an error, it is dropped (RFC 9001 §5.5).
+enum CryptoError derives Eq, Display
+    // The packet is too short for header protection to sample: its packet number and payload are
+    // under 4 bytes, so it needs PADDING (RFC 9001 §5.4.2).
+    TooShort
+    // The buffer has no room left for the padding or the tag.
+    NoRoom
+    // OpenSSL refused or failed, with its message.
+    Failed(message: string)
+end CryptoError
+
+private failed(e: Error) -> CryptoError = CryptoError.Failed(e.message)
+
+// The packet cipher of a TLS 1.3 suite.
+suite_aead(suite: Suite) -> Aead =
+    suite match
+        Aes128GcmSha256 -> Aead.Aes128Gcm
+        Aes256GcmSha384 -> Aead.Aes256Gcm
+        ChaCha20Poly1305Sha256 -> Aead.ChaCha20Poly1305
+
+// The hash a suite derives its keys with: SHA-384 for AES-256-GCM, SHA-256 for the other two.
+suite_digest(suite: Suite) -> Digest =
+    suite match
+        Aes256GcmSha384 -> Digest.Sha384
+        _ -> Digest.Sha256
+
+// The packet key's length, which the header-protection key shares: 16 bytes for AES-128-GCM, 32 for
+// the other two.
+suite_key_len(suite: Suite) -> usize =
+    suite match
+        Aes128GcmSha256 -> 16
+        _ -> 32
+
+// The length of a suite's secrets: its hash's.
+suite_secret_len(suite: Suite) -> usize =
+    suite match
+        Aes256GcmSha384 -> 48
+        _ -> 32
+
+// What header protection left of a packet once it is removed: the first byte with its low bits in
+// the clear, the full packet number, and where the protected payload starts.
+struct Unmasked derives Eq, Display
+    first: u8
+    pn: u62
+    // The header's length, packet number included, from the start of the packet. The payload and
+    // its tag follow it.
+    header_len: usize
+
+    // A short header's Key Phase bit (RFC 9001 §6); a long header has none, and answers `false`.
+    key_phase(self) -> bool = self.first & 0x80 == 0 && self.first & 0x04 != 0
+
+    // The Reserved Bits, which a packet that opens must carry as 0 (RFC 9000 §17.2, §17.3.1): two
+    // bits of the first byte, at 0x0c in a long header and 0x18 in a short one.
+    reserved_bits(self) -> u8 = if self.first & 0x80 != 0 then self.first & 0x0c else self.first & 0x18
+end Unmasked
+
+// A packet that opened: its header in the clear and where its payload lies, from the start of the
+// packet. The payload's frames are `packet[start..<end]`.
+struct Opened derives Eq, Display
+    first: u8
+    pn: u62
+    start: usize
+    end: usize
+
+    key_phase(self) -> bool = self.first & 0x80 == 0 && self.first & 0x04 != 0
+
+    reserved_bits(self) -> u8 = if self.first & 0x80 != 0 then self.first & 0x0c else self.first & 0x18
+end Opened
+
+// The keys protecting one direction of one encryption level (RFC 9001 §5.1): the AEAD key, the IV
+// and the header-protection key, derived from a secret TLS yielded, which is kept for key update.
+//
+// **The secret and the IV are wiped when the keys are dropped**, and the AEAD and HP contexts free
+// (and so wipe) their expanded keys.
+struct PacketKeys
+    private[quic] suite: Suite
+    private[quic] secret: Buf[u8]
+    private[quic] iv: Buf[u8]
+    private[quic] aead: &AeadKey
+    private[quic] hp: &HpKey
+
+    // The suite these keys are for.
+    cipher_suite(&self) -> Suite = self.suite
+
+    // The next generation's keys (RFC 9001 §6.1): the secret moves on through "quic ku", and the
+    // packet key and IV are derived from it again. **The header-protection key does not change**, so
+    // the next keys share this one's.
+    updated(&self) -> Result[&PacketKeys, Error]
+        val digest = suite_digest(self.suite)
+        val next = hkdf_expand_label(digest, self.secret.view(), "quic ku", "".bytes, self.secret.len())?
+
+        keys_over(self.suite, next, self.hp)
+    end updated
+
+    // Removes header protection from `packet` where it lies (RFC 9001 §5.4) and recovers the full
+    // packet number from `largest`, the largest one received in its space so far (RFC 9000
+    // appendix A.3). `packet` runs from the packet's first byte to its last, tag included, and its
+    // packet number starts at `pn_offset`, as `parse_header` reports.
+    //
+    // `None`, with nothing changed, when the packet is too short to sample: it is dropped. The
+    // header's bytes are changed in place, so a packet whose payload then does not open is no longer
+    // the one that arrived; it is dropped as well.
+    unmask(&self, packet: []u8, pn_offset: usize, largest: Option[u62]) -> Option[Unmasked]
+        if pn_offset == 0 || packet.len < pn_offset + SAMPLE_OFFSET + HP_SAMPLE_LEN then return None
+
+        var mask: [5]u8 = [0; 5]
+
+        if self.hp.mask(packet[pn_offset + SAMPLE_OFFSET..<pn_offset + SAMPLE_OFFSET + HP_SAMPLE_LEN], mask[..]).is_err() then return None
+
+        val first = packet[0] ^ mask[0] & first_byte_bits(packet[0])
+        val pn_len = pn_len_of(first)
+
+        packet[0] = first
+
+        for i in 0..<pn_len
+            packet[pn_offset + i] = packet[pn_offset + i] ^ mask[1 + i]
+
+        var r = reader(packet[pn_offset..<pn_offset + pn_len])
+        val truncated = read_pn(&r, pn_len)?
+
+        Some(Unmasked(first, decode_pn(largest, truncated, pn_len), pn_offset + pn_len))
+    end unmask
+
+    // Opens the payload of a packet whose header protection `unmask` removed, in place: `Some` of the
+    // payload's length, which starts at `u.header_len`, or `None` when it does not authenticate (and
+    // what it decrypted to is wiped). The header, as unmasked, is the associated data.
+    //
+    // A packet unmasked with one generation's keys opens with another's: the header-protection key is
+    // the same, and the Key Phase bit says which packet key to try.
+    open(&self, packet: []u8, u: Unmasked) -> Option[usize]
+        if u.header_len > packet.len then return None
+
+        var nonce: [12]u8 = [0; 12]
+
+        self.nonce_into(u.pn, nonce[..])
+
+        self.aead.open_in_place(nonce[..], packet[..<u.header_len], packet[u.header_len..]) match
+            Ok(Some(n)) -> Some(n)
+            _ -> None
+    end open
+
+    // `unmask`, then `open`, with these keys: the packet's header in the clear and where its payload
+    // lies, or `None` for a packet that is dropped.
+    unprotect(&self, packet: []u8, pn_offset: usize, largest: Option[u62]) -> Option[Opened]
+        val u = self.unmask(packet, pn_offset, largest)?
+        val n = self.open(packet, u)?
+
+        Some(Opened(u.first, u.pn, u.header_len, u.header_len + n))
+    end unprotect
+
+    // Seals `packet` where it lies and applies header protection (RFC 9001 §5.3, §5.4). `packet`
+    // holds the header with its first byte and packet number `pn` in the clear, the packet number
+    // starting at `pn_offset`, then the payload, then `PACKET_TAG_LEN` bytes the tag is written into.
+    // A long header's Length must already count the tag (`finish_packet` does).
+    //
+    // `TooShort`, with nothing changed, when the packet number and payload are under 4 bytes, which
+    // leaves header protection nothing to sample.
+    protect(&self, packet: []u8, pn_offset: usize, pn: u62) -> Result[unit, CryptoError]
+        if packet.len == 0 || pn_offset == 0 then return Err(TooShort)
+
+        val first = packet[0]
+        val header_len = pn_offset + pn_len_of(first)
+
+        if packet.len < pn_offset + SAMPLE_OFFSET + HP_SAMPLE_LEN || packet.len < header_len + PACKET_TAG_LEN then return Err(TooShort)
+
+        var nonce: [12]u8 = [0; 12]
+
+        self.nonce_into(pn, nonce[..])
+
+        val body = packet.len - header_len - PACKET_TAG_LEN
+
+        self.aead.seal_in_place(nonce[..], packet[..<header_len], packet[header_len..], body).map_err(failed)?
+
+        var mask: [5]u8 = [0; 5]
+
+        self.hp.mask(packet[pn_offset + SAMPLE_OFFSET..<pn_offset + SAMPLE_OFFSET + HP_SAMPLE_LEN], mask[..]).map_err(failed)?
+
+        packet[0] = first ^ mask[0] & first_byte_bits(first)
+
+        for i in 0..<header_len - pn_offset
+            packet[pn_offset + i] = packet[pn_offset + i] ^ mask[1 + i]
+
+        Ok(())
+    end protect
+
+    // Finishes the packet `m` marks in `e` and protects it: pads the payload with PADDING frames
+    // where header protection needs a longer one, back-patches a long header's Length, writes the
+    // tag after the payload and seals. The tag may go past the encoder's limit, which is where packet
+    // assembly keeps room for it; the limit is raised to cover it.
+    //
+    // `NoRoom` when the padding does not fit within the limit or the tag within the buffer; `e` is
+    // then left at the end of the payload, the packet unprotected.
+    seal(&self, e: *Encoder, m: PacketMark, pn: u62) -> Result[unit, CryptoError]
+        while e.pos < m.pn_offset + SAMPLE_OFFSET
+            if !e.put_u8(0) then return Err(NoRoom)
+
+        if e.out.len - e.pos < PACKET_TAG_LEN || !finish_packet(e, m, PACKET_TAG_LEN) then return Err(NoRoom)
+
+        e.pos += PACKET_TAG_LEN
+
+        if e.limit < e.pos then e.limit = e.pos
+
+        self.protect(e.out[m.start..<e.pos], m.pn_offset - m.start, pn)
+    end seal
+
+    // The nonce of packet `pn` (RFC 9001 §5.3): the IV with the packet number, big-endian, XORed into
+    // its last eight bytes.
+    private nonce_into(&self, pn: u62, out: []u8)
+        for i in 0..<PACKET_IV_LEN
+            out[i] = self.iv[i]
+
+        for i in 0..<8
+            out[PACKET_IV_LEN - 1 - i] = out[PACKET_IV_LEN - 1 - i] ^ u8(u64(pn) >> u64(8 * i) & 0xff)
+    end nonce_into
+end PacketKeys
+
+impl Drop for PacketKeys
+    drop(self)
+        wipe(self.secret.view_mut())
+        wipe(self.iv.view_mut())
+
+// The bits of the first byte header protection covers: four in a long header, five in a short one.
+private first_byte_bits(first: u8) -> u8 = if first & 0x80 != 0 then 0x0f else 0x1f
+
+private quic_label(suite: Suite, secret: []const u8, label: string, length: usize) -> Result[Buf[u8], Error] =
+    hkdf_expand_label(suite_digest(suite), secret, label, "".bytes, length)
+
+// Packet keys over `secret`, with `hp` the header-protection key already made.
+private keys_over(suite: Suite, secret: Buf[u8], hp: &HpKey) -> Result[&PacketKeys, Error]
+    var key = quic_label(suite, secret.view(), "quic key", suite_key_len(suite))?
+    val iv = quic_label(suite, secret.view(), "quic iv", PACKET_IV_LEN)?
+    val aead = aead_key(suite_aead(suite), key.view())
+
+    wipe(key.view_mut())
+
+    Ok(PacketKeys(suite, secret, iv, aead?, hp))
+end keys_over
+
+// The packet keys a secret TLS yielded makes under `suite` (RFC 9001 §5.1): "quic key", "quic iv" and
+// "quic hp" expanded with the suite's hash. The secret is copied in and kept for key update; it is as
+// long as the suite's hash.
+packet_keys(suite: Suite, secret: []const u8) -> Result[&PacketKeys, Error]
+    var hp_bytes = quic_label(suite, secret, "quic hp", suite_key_len(suite))?
+    val hp = hp_key(suite_aead(suite), hp_bytes.view())
+
+    wipe(hp_bytes.view_mut())
+
+    var kept: Buf[u8] = buf()
+
+    kept.extend(secret)
+    keys_over(suite, kept, hp?)
+end packet_keys
+
+// Packet keys from their parts as they are, the key, IV and header-protection key already derived.
+// The secret is unknown, so these keys cannot be updated meaningfully; the tests mutate keys through it.
+private[quic] keys_from_parts(suite: Suite, key: []const u8, iv: []const u8, hp: []const u8) -> Result[&PacketKeys, Error]
+    var kept_iv: Buf[u8] = buf()
+    var secret: Buf[u8] = buf()
+
+    kept_iv.extend(iv)
+
+    for _ in 0..<suite_secret_len(suite)
+        secret.push(0)
+
+    Ok(PacketKeys(suite, secret, kept_iv, aead_key(suite_aead(suite), key)?, hp_key(suite_aead(suite), hp)?))
+end keys_from_parts
+
+// The two Initial secrets (RFC 9001 §5.2).
+struct InitialSecrets
+    client: Buf[u8]
+    server: Buf[u8]
+
+// The secret both Initial secrets are expanded from: HKDF-Extract of the DCID under version 1's salt.
+private[quic] initial_secret(dcid: []const u8) -> Result[Buf[u8], Error] = hkdf_extract(Digest.Sha256, INITIAL_SALT_V1[..], dcid)
+
+// The Initial secrets the client's first Destination Connection ID makes, in QUIC version 1:
+// HKDF-Extract with the version's salt, then "client in" and "server in".
+initial_secrets(dcid: []const u8) -> Result[InitialSecrets, Error]
+    var initial = initial_secret(dcid)?
+    val client = hkdf_expand_label(Digest.Sha256, initial.view(), "client in", "".bytes, 32)
+    val server = hkdf_expand_label(Digest.Sha256, initial.view(), "server in", "".bytes, 32)
+
+    wipe(initial.view_mut())
+
+    Ok(InitialSecrets(client?, server?))
+end initial_secrets
+
+// The keys of the Initial packets each end sends, which are AES-128-GCM with SHA-256 always.
+struct InitialKeys
+    client: &PacketKeys
+    server: &PacketKeys
+
+// The Initial keys of both ends, from the Destination Connection ID of the client's first Initial
+// (RFC 9001 §5.2). The client protects with `client` and opens with `server`; the server the other
+// way about.
+initial_keys(dcid: []const u8) -> Result[InitialKeys, Error]
+    var s = initial_secrets(dcid)?
+    val client = packet_keys(Suite.Aes128GcmSha256, s.client.view())
+    val server = packet_keys(Suite.Aes128GcmSha256, s.server.view())
+
+    wipe(s.client.view_mut())
+    wipe(s.server.view_mut())
+
+    Ok(InitialKeys(client?, server?))
+end initial_keys
+
+// The Retry pseudo-packet (RFC 9001 §5.8): the Original Destination Connection ID with its one-byte
+// length, then the Retry packet up to its tag.
+private retry_pseudo_packet(odcid: []const u8, retry: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    out.push(u8(odcid.len))
+    out.extend(odcid)
+    out.extend(retry)
+
+    out
+end retry_pseudo_packet
+
+// The 16-byte integrity tag of a version 1 Retry packet whose bytes up to the tag are `retry`, sent in
+// answer to an Initial whose Destination Connection ID was `odcid` (RFC 9001 §5.8): AES-128-GCM under
+// the fixed key and nonce, over nothing, with the pseudo-packet as associated data. An `odcid` over 20
+// bytes is refused: no version 1 Initial carries one.
+retry_integrity_tag(odcid: []const u8, retry: []const u8) -> Result[Buf[u8], Error]
+    if odcid.len > MAX_CID_LEN then return Err(Error(0, 0, s"a version 1 connection ID is at most 20 bytes, and this one is ${odcid.len}", 0))
+
+    aead_seal(Aead.Aes128Gcm, RETRY_KEY_V1[..], RETRY_NONCE_V1[..], retry_pseudo_packet(odcid, retry).view(), "".bytes)
+end retry_integrity_tag
+
+// Whether a whole Retry packet, tag included, carries the tag the Initial it answers makes: the client's
+// check before it takes a Retry (RFC 9001 §5.8). The tags are compared in constant time.
+retry_is_authentic(odcid: []const u8, retry: []const u8) -> bool
+    if retry.len <= RETRY_TAG_LEN || odcid.len > MAX_CID_LEN then return false
+
+    val cut = retry.len - RETRY_TAG_LEN
+
+    retry_integrity_tag(odcid, retry[..<cut]) match
+        Ok(tag) -> tag.len() == RETRY_TAG_LEN && equal(tag.view(), retry[cut..])
+        Err(_) -> false
+end retry_is_authentic
+
+// Writes a version 1 Retry packet (RFC 9000 §17.2.5) with its integrity tag, in answer to an Initial
+// whose Destination Connection ID was `odcid`. `false`, and nothing written, where `put_retry` refuses
+// or the tag cannot be made.
+put_sealed_retry(e: *Encoder, dcid: ConnectionId, scid: ConnectionId, token: []const u8, odcid: []const u8) -> bool
+    val start = e.pos
+    val placeholder: [16]u8 = [0; 16]
+
+    if !put_retry(e, QUIC_V1, dcid, scid, token, placeholder[..]) then return false
+
+    val cut = e.pos - RETRY_TAG_LEN
+
+    retry_integrity_tag(odcid, e.out[start..<cut]) match
+        Ok(tag) ->
+            for i in 0..<RETRY_TAG_LEN
+                e.out[cut + i] = tag[i]
+
+            true
+        Err(_) ->
+            e.pos = start
+            false
+end put_sealed_retry

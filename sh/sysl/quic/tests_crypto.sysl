@@ -1,0 +1,591 @@
+module sh.sysl.quic
+@tests
+
+import sh.sysl.openssl.{Suite, Digest, hkdf_expand_label}
+import sysl.buf.{Buf, buf}
+
+// Packet protection against RFC 9001 appendix A, byte for byte: the Initial secrets and keys (A.1),
+// the client's Initial (A.2) and the server's (A.3) built with `begin_long` and sealed, the Retry
+// integrity tag (A.4), and the ChaCha20-Poly1305 short-header packet with its key-update secret (A.5).
+// Each packet also unprotects to its payload.
+//
+// **Every vector is then shown able to fail**: each byte of each protected packet, and each byte of
+// its packet key, IV and header-protection key (and of the connection ID the Initial keys come from),
+// changed one at a time, and the packet must not open; after all of that the real one still does.
+
+// -- the vectors ---------------------------------------------------------------------------------------
+
+private a_dcid() -> Buf[u8] = unhex("8394c8f03e515708")
+
+private a2_crypto_frame() -> Buf[u8] = unhex(raw"""
+    060040f1010000ed0303ebf8fa56f129 39b9584a3896472ec40bb863cfd3e868
+    04fe3a47f06a2b69484c000004130113 02010000c000000010000e00000b6578
+    616d706c652e636f6dff01000100000a 00080006001d00170018001000070005
+    04616c706e0005000501000000000033 00260024001d00209370b2c9caa47fba
+    baf4559fedba753de171fa71f50f1ce1 5d43e994ec74d748002b000302030400
+    0d0010000e0403050306030203080408 050806002d00020101001c0002400100
+    3900320408ffffffffffffffff050480 00ffff07048000ffff08011001048000
+    75300901100f088394c8f03e51570806 048000ffff
+    """)
+
+// The CRYPTO frame and PADDING to 1162 bytes.
+private a2_payload() -> Buf[u8]
+    var out = a2_crypto_frame()
+
+    while out.len() < 1162
+        out.push(0)
+
+    out
+end a2_payload
+
+private a2_packet() -> Buf[u8] = unhex(raw"""
+    c000000001088394c8f03e5157080000 449e7b9aec34d1b1c98dd7689fb8ec11
+    d242b123dc9bd8bab936b47d92ec356c 0bab7df5976d27cd449f63300099f399
+    1c260ec4c60d17b31f8429157bb35a12 82a643a8d2262cad67500cadb8e7378c
+    8eb7539ec4d4905fed1bee1fc8aafba1 7c750e2c7ace01e6005f80fcb7df6212
+    30c83711b39343fa028cea7f7fb5ff89 eac2308249a02252155e2347b63d58c5
+    457afd84d05dfffdb20392844ae81215 4682e9cf012f9021a6f0be17ddd0c208
+    4dce25ff9b06cde535d0f920a2db1bf3 62c23e596d11a4f5a6cf3948838a3aec
+    4e15daf8500a6ef69ec4e3feb6b1d98e 610ac8b7ec3faf6ad760b7bad1db4ba3
+    485e8a94dc250ae3fdb41ed15fb6a8e5 eba0fc3dd60bc8e30c5c4287e53805db
+    059ae0648db2f64264ed5e39be2e20d8 2df566da8dd5998ccabdae053060ae6c
+    7b4378e846d29f37ed7b4ea9ec5d82e7 961b7f25a9323851f681d582363aa5f8
+    9937f5a67258bf63ad6f1a0b1d96dbd4 faddfcefc5266ba6611722395c906556
+    be52afe3f565636ad1b17d508b73d874 3eeb524be22b3dcbc2c7468d54119c74
+    68449a13d8e3b95811a198f3491de3e7 fe942b330407abf82a4ed7c1b311663a
+    c69890f4157015853d91e923037c227a 33cdd5ec281ca3f79c44546b9d90ca00
+    f064c99e3dd97911d39fe9c5d0b23a22 9a234cb36186c4819e8b9c5927726632
+    291d6a418211cc2962e20fe47feb3edf 330f2c603a9d48c0fcb5699dbfe58964
+    25c5bac4aee82e57a85aaf4e2513e4f0 5796b07ba2ee47d80506f8d2c25e50fd
+    14de71e6c418559302f939b0e1abd576 f279c4b2e0feb85c1f28ff18f58891ff
+    ef132eef2fa09346aee33c28eb130ff2 8f5b766953334113211996d20011a198
+    e3fc433f9f2541010ae17c1bf202580f 6047472fb36857fe843b19f5984009dd
+    c324044e847a4f4a0ab34f719595de37 252d6235365e9b84392b061085349d73
+    203a4a13e96f5432ec0fd4a1ee65accd d5e3904df54c1da510b0ff20dcc0c77f
+    cb2c0e0eb605cb0504db87632cf3d8b4 dae6e705769d1de354270123cb11450e
+    fc60ac47683d7b8d0f811365565fd98c 4c8eb936bcab8d069fc33bd801b03ade
+    a2e1fbc5aa463d08ca19896d2bf59a07 1b851e6c239052172f296bfb5e724047
+    90a2181014f3b94a4e97d117b4381303 68cc39dbb2d198065ae3986547926cd2
+    162f40a29f0c3c8745c0f50fba3852e5 66d44575c29d39a03f0cda721984b6f4
+    40591f355e12d439ff150aab7613499d bd49adabc8676eef023b15b65bfc5ca0
+    6948109f23f350db82123535eb8a7433 bdabcb909271a6ecbcb58b936a88cd4e
+    8f2e6ff5800175f113253d8fa9ca8885 c2f552e657dc603f252e1a8e308f76f0
+    be79e2fb8f5d5fbbe2e30ecadd220723 c8c0aea8078cdfcb3868263ff8f09400
+    54da48781893a7e49ad5aff4af300cd8 04a6b6279ab3ff3afb64491c85194aab
+    760d58a606654f9f4400e8b38591356f bf6425aca26dc85244259ff2b19c41b9
+    f96f3ca9ec1dde434da7d2d392b905dd f3d1f9af93d1af5950bd493f5aa731b4
+    056df31bd267b6b90a079831aaf579be 0a39013137aac6d404f518cfd4684064
+    7e78bfe706ca4cf5e9c5453e9f7cfd2b 8b4c8d169a44e55c88d4a9a7f9474241
+    e221af44860018ab0856972e194cd934
+    """)
+
+private a3_payload() -> Buf[u8] = unhex(raw"""
+    02000000000600405a020000560303ee fce7f7b37ba1d1632e96677825ddf739
+    88cfc79825df566dc5430b9a045a1200 130100002e00330024001d00209d3c94
+    0d89690b84d08a60993c144eca684d10 81287c834d5311bcf32bb9da1a002b00
+    020304
+    """)
+
+private a3_packet() -> Buf[u8] = unhex(raw"""
+    cf000000010008f067a5502a4262b500 4075c0d95a482cd0991cd25b0aac406a
+    5816b6394100f37a1c69797554780bb3 8cc5a99f5ede4cf73c3ec2493a1839b3
+    dbcba3f6ea46c5b7684df3548e7ddeb9 c3bf9c73cc3f3bded74b562bfb19fb84
+    022f8ef4cdd93795d77d06edbb7aaf2f 58891850abbdca3d20398c276456cbc4
+    2158407dd074ee
+    """)
+
+private a3_scid() -> Buf[u8] = unhex("f067a5502a4262b5")
+
+private a4_packet() -> Buf[u8] = unhex("ff000000010008f067a5502a4262b574 6f6b656e04a265ba2eff4d829058fb3f 0f2496ba")
+
+private a5_secret() -> Buf[u8] = unhex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
+
+private a5_packet() -> Buf[u8] = unhex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb")
+
+private val a5_pn: u62 = 654360564
+
+private cid_of(b: Buf[u8]) -> ConnectionId = connection_id(b.view()).unwrap()
+
+// -- opening a datagram's first packet -----------------------------------------------------------------
+
+// What a packet opened to: the header in the clear, and a copy of the payload.
+private struct Got
+    opened: Opened
+    payload: Buf[u8]
+
+// Where `parse_header` found a protected packet in `datagram`.
+private struct Found
+    start: usize
+    pn_offset: usize
+    end: usize
+
+private found(datagram: []const u8, short_cid_len: usize) -> Option[Found]
+    var r = reader(datagram)
+
+    parse_header(&r, short_cid_len) match
+        Ok(h) -> if h.is_protected() then Some(Found(h.start, h.pn_offset, h.end)) else None
+        Err(_) -> None
+end found
+
+// The first packet of a copy of `datagram`, parsed and unprotected with `keys`, or `None` when it
+// does not parse or does not open.
+private got(keys: &PacketKeys, datagram: []const u8, short_cid_len: usize, largest: Option[u62]) -> Option[Got]
+    var copy = joined(datagram, "".bytes)
+    val f = found(copy.view(), short_cid_len)?
+    val o = keys.unprotect(copy.view_mut()[f.start..<f.end], f.pn_offset - f.start, largest)?
+
+    Some(Got(o, joined(copy.view()[f.start + o.start..<f.start + o.end], "".bytes)))
+end got
+
+// Each byte of `datagram` changed alone, and the packet must not open; then the real one must.
+private every_byte_matters(keys: &PacketKeys, datagram: []const u8, short_cid_len: usize, largest: Option[u62])
+    for i in 0..<datagram.len
+        var bad = joined(datagram, "".bytes)
+
+        bad[i] = bad[i] ^ 0x01
+
+        assert(got(keys, bad.view(), short_cid_len, largest).is_none(), s"byte ${i} of the packet was changed and it still opened")
+
+    assert(got(keys, datagram, short_cid_len, largest).is_some(), "the real packet no longer opens")
+end every_byte_matters
+
+// Each byte of the packet key, the IV and the header-protection key changed alone, and the packet
+// must not open under the keys they make; under the parts as they are, it must.
+private every_key_byte_matters(suite: Suite, key: []const u8, iv: []const u8, hp: []const u8, datagram: []const u8, short_cid_len: usize, largest: Option[u62])
+    for part in 0..<3
+        val n = if part == 0 then key.len elif part == 1 then iv.len else hp.len
+
+        for i in 0..<n
+            var k = joined(key, "".bytes)
+            var v = joined(iv, "".bytes)
+            var h = joined(hp, "".bytes)
+
+            if part == 0 then k[i] = k[i] ^ 0x01 elif part == 1 then v[i] = v[i] ^ 0x01 else h[i] = h[i] ^ 0x01
+
+            val keys = keys_from_parts(suite, k.view(), v.view(), h.view()).unwrap()
+
+            assert(got(keys, datagram, short_cid_len, largest).is_none(), s"byte ${i} of key part ${part} was changed and the packet still opened")
+
+    val keys = keys_from_parts(suite, key, iv, hp).unwrap()
+
+    assert(got(keys, datagram, short_cid_len, largest).is_some(), "the real keys no longer open the packet")
+end every_key_byte_matters
+
+private label(secret: []const u8, name: string, length: usize) -> Buf[u8] =
+    hkdf_expand_label(Digest.Sha256, secret, name, "".bytes, length).unwrap()
+
+// -- A.1 -------------------------------------------------------------------------------------------------
+
+@test
+rfc_9001_a1_initial_secrets_and_keys()
+    assert(initial_secret(a_dcid().view()).unwrap() == unhex("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"), "the initial secret is not the RFC's")
+
+    val s = initial_secrets(a_dcid().view()).unwrap()
+
+    assert(s.client == unhex("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea"), "the client initial secret is not the RFC's")
+    assert(s.server == unhex("3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b"), "the server initial secret is not the RFC's")
+
+    // The labels as A.1 prints them, through the same expansion the keys use.
+    assert(label(s.client.view(), "quic key", 16) == unhex("1f369613dd76d5467730efcbe3b1a22d"), "the client key is not the RFC's")
+    assert(label(s.client.view(), "quic hp", 16) == unhex("9f50449e04a0e810283a1e9933adedd2"), "the client hp key is not the RFC's")
+    assert(label(s.server.view(), "quic key", 16) == unhex("cf3a5331653c364c88f0f379b6067e37"), "the server key is not the RFC's")
+    assert(label(s.server.view(), "quic hp", 16) == unhex("c206b8d9b9f0f37644430b490eeaa314"), "the server hp key is not the RFC's")
+
+    val k = initial_keys(a_dcid().view()).unwrap()
+
+    assert(k.client.iv == unhex("fa044b2f42a3fd3b46fb255c"), "the client IV is not the RFC's")
+    assert(k.server.iv == unhex("0ac1493ca1905853b0bba03e"), "the server IV is not the RFC's")
+    assert(k.client.secret == s.client, "the client keys do not keep their secret")
+    assert(k.client.cipher_suite() == Suite.Aes128GcmSha256, "Initial packets are not AES-128-GCM")
+end rfc_9001_a1_initial_secrets_and_keys
+
+// -- A.2 -------------------------------------------------------------------------------------------------
+
+@test
+rfc_9001_a2_client_initial_protects_byte_for_byte()
+    val keys = initial_keys(a_dcid().view()).unwrap()
+    var store = [u8(0); 1200]
+    var e = encoder(store)
+    val m = begin_long(&e, Initial, QUIC_V1, cid_of(a_dcid()), empty_cid(), "".bytes, 2, 4).unwrap()
+
+    assert(e.put_bytes(a2_payload().view()), "the payload did not fit")
+
+    keys.client.seal(&e, m, 2).unwrap()
+
+    assert_eq(e.pos, 1200)
+    assert(e.written() == a2_packet().view(), "the protected client Initial is not the RFC's")
+end rfc_9001_a2_client_initial_protects_byte_for_byte
+
+@test
+rfc_9001_a2_client_initial_unprotects()
+    val keys = initial_keys(a_dcid().view()).unwrap()
+    val g = got(keys.client, a2_packet().view(), 0, None).unwrap()
+
+    assert_eq(g.opened.pn, 2)
+    assert_eq(g.opened.first, 0xc3)
+    assert_eq(g.opened.reserved_bits(), 0)
+    assert(!g.opened.key_phase(), "a long header has no key phase")
+    assert(g.payload == a2_payload(), "the client Initial opened to another payload")
+
+    // The other end's keys do not open it.
+    assert(got(keys.server, a2_packet().view(), 0, None).is_none(), "the server's keys opened the client's Initial")
+end rfc_9001_a2_client_initial_unprotects
+
+@test
+rfc_9001_a2_every_byte_and_key_byte_matters()
+    val keys = initial_keys(a_dcid().view()).unwrap()
+
+    every_byte_matters(keys.client, a2_packet().view(), 0, None)
+    every_key_byte_matters(Suite.Aes128GcmSha256, unhex("1f369613dd76d5467730efcbe3b1a22d").view(), unhex("fa044b2f42a3fd3b46fb255c").view(), unhex("9f50449e04a0e810283a1e9933adedd2").view(), a2_packet().view(), 0, None)
+
+    // And each byte of the connection ID the keys come from.
+    for i in 0..<8
+        var dcid = a_dcid()
+
+        dcid[i] = dcid[i] ^ 0x01
+
+        assert(got(initial_keys(dcid.view()).unwrap().client, a2_packet().view(), 0, None).is_none(), s"byte ${i} of the DCID was changed and the packet still opened")
+end rfc_9001_a2_every_byte_and_key_byte_matters
+
+// -- A.3 -------------------------------------------------------------------------------------------------
+
+@test
+rfc_9001_a3_server_initial_protects_byte_for_byte()
+    val keys = initial_keys(a_dcid().view()).unwrap()
+    var store = [u8(0); 1200]
+    var e = encoder(store)
+    val m = begin_long(&e, Initial, QUIC_V1, empty_cid(), cid_of(a3_scid()), "".bytes, 1, 2).unwrap()
+
+    assert(e.put_bytes(a3_payload().view()), "the payload did not fit")
+
+    keys.server.seal(&e, m, 1).unwrap()
+
+    assert(e.written() == a3_packet().view(), "the protected server Initial is not the RFC's")
+end rfc_9001_a3_server_initial_protects_byte_for_byte
+
+@test
+rfc_9001_a3_server_initial_unprotects_and_every_byte_matters()
+    val keys = initial_keys(a_dcid().view()).unwrap()
+    val g = got(keys.server, a3_packet().view(), 0, None).unwrap()
+
+    assert_eq(g.opened.pn, 1)
+    assert_eq(g.opened.first, 0xc1)
+    assert(g.payload == a3_payload(), "the server Initial opened to another payload")
+
+    every_byte_matters(keys.server, a3_packet().view(), 0, None)
+    every_key_byte_matters(Suite.Aes128GcmSha256, unhex("cf3a5331653c364c88f0f379b6067e37").view(), unhex("0ac1493ca1905853b0bba03e").view(), unhex("c206b8d9b9f0f37644430b490eeaa314").view(), a3_packet().view(), 0, None)
+end rfc_9001_a3_server_initial_unprotects_and_every_byte_matters
+
+// -- A.4 -------------------------------------------------------------------------------------------------
+
+@test
+rfc_9001_a4_retry_integrity_tag()
+    val packet = a4_packet()
+    val cut = packet.len() - RETRY_TAG_LEN
+
+    assert(retry_integrity_tag(a_dcid().view(), packet.view()[..<cut]).unwrap().view() == packet.view()[cut..], "the Retry tag is not the RFC's")
+    assert(retry_is_authentic(a_dcid().view(), packet.view()), "the RFC's Retry is not authentic")
+
+    // Q2's parser finds the tag where the check takes it from.
+    var r = reader(packet.view())
+    val h = parse_header(&r, 0).unwrap()
+
+    assert(h.kind == Retry, "the Retry did not parse as one")
+    assert(h.retry_tag == packet.view()[cut..], "the parsed tag is not the packet's last 16 bytes")
+    assert(h.token == "token".bytes, "the Retry's token is not the RFC's")
+end rfc_9001_a4_retry_integrity_tag
+
+@test
+rfc_9001_a4_every_byte_of_the_retry_and_the_odcid_matters()
+    val packet = a4_packet()
+
+    for i in 0..<packet.len()
+        var bad = joined(packet.view(), "".bytes)
+
+        bad[i] = bad[i] ^ 0x01
+
+        assert(!retry_is_authentic(a_dcid().view(), bad.view()), s"byte ${i} of the Retry was changed and it is still authentic")
+
+    for i in 0..<8
+        var odcid = a_dcid()
+
+        odcid[i] = odcid[i] ^ 0x01
+
+        assert(!retry_is_authentic(odcid.view(), packet.view()), s"byte ${i} of the ODCID was changed and the Retry is still authentic")
+
+    // An ODCID cut short or grown, a packet that is only a tag, and an ODCID no version 1 carries.
+    assert(!retry_is_authentic(a_dcid().view()[..<7], packet.view()), "a shorter ODCID was taken")
+    val long = pattern(21, 0)
+
+    assert(!retry_is_authentic(joined(a_dcid().view(), "x".bytes).view(), packet.view()), "a longer ODCID was taken")
+    assert(!retry_is_authentic(a_dcid().view(), packet.view()[packet.len() - RETRY_TAG_LEN..]), "a bare tag was taken")
+    assert(retry_integrity_tag(long.view(), packet.view()).is_err(), "a 21-byte ODCID was taken")
+    assert(!retry_is_authentic(long.view(), packet.view()), "a 21-byte ODCID was taken to check")
+    assert(retry_is_authentic(a_dcid().view(), packet.view()), "the real Retry is no longer authentic")
+end rfc_9001_a4_every_byte_of_the_retry_and_the_odcid_matters
+
+@test
+a_sealed_retry_is_authentic_and_parses()
+    val packet = a4_packet()
+    var store = [u8(0); 64]
+    var e = encoder(store)
+
+    assert(put_sealed_retry(&e, empty_cid(), cid_of(a3_scid()), "token".bytes, a_dcid().view()), "the Retry was not written")
+    assert_eq(e.pos, packet.len())
+
+    // The RFC's first byte has its unused bits set, so only the bytes after it match; the tag covers
+    // the first byte, so it is checked by authenticity rather than against the RFC's.
+    val cut = packet.len() - RETRY_TAG_LEN
+
+    assert(e.written()[1..<cut] == packet.view()[1..<cut], "the Retry's fields are not the RFC's")
+    assert(retry_is_authentic(a_dcid().view(), e.written()), "the sealed Retry is not authentic")
+    assert(!retry_is_authentic(a3_scid().view(), e.written()), "the sealed Retry is authentic for another ODCID")
+
+    // Refused, and nothing written: an empty token, no room, an ODCID over 20 bytes.
+    var small = [u8(0); 20]
+    var f = encoder(small)
+
+    assert(!put_sealed_retry(&f, empty_cid(), cid_of(a3_scid()), "".bytes, a_dcid().view()), "an empty token was taken")
+    assert(!put_sealed_retry(&f, empty_cid(), cid_of(a3_scid()), "token".bytes, a_dcid().view()), "a Retry was written past the buffer")
+    var room = [u8(0); 64]
+    var g = encoder(room)
+
+    assert(!put_sealed_retry(&g, empty_cid(), cid_of(a3_scid()), "token".bytes, pattern(21, 0).view()), "a 21-byte ODCID was taken")
+    assert_eq(f.pos, 0)
+    assert_eq(g.pos, 0)
+end a_sealed_retry_is_authentic_and_parses
+
+// -- A.5 -------------------------------------------------------------------------------------------------
+
+@test
+rfc_9001_a5_chacha20_short_header_byte_for_byte()
+    val keys = packet_keys(Suite.ChaCha20Poly1305Sha256, a5_secret().view()).unwrap()
+
+    assert(keys.iv == unhex("e0459b3474bdd0e44a41c144"), "the IV is not the RFC's")
+
+    var store = [u8(0); 64]
+    var e = encoder(store)
+    val m = begin_short(&e, empty_cid(), false, false, a5_pn, 3).unwrap()
+
+    assert(e.put_u8(0x01), "the PING did not fit")
+
+    keys.seal(&e, m, a5_pn).unwrap()
+
+    assert(e.written() == a5_packet().view(), "the protected short-header packet is not the RFC's")
+
+    val g = got(keys, a5_packet().view(), 0, Some(a5_pn - 1)).unwrap()
+
+    assert_eq(g.opened.pn, a5_pn)
+    assert_eq(g.opened.first, 0x42)
+    assert(!g.opened.key_phase(), "the RFC's packet is in key phase 0")
+    assert_eq(g.opened.reserved_bits(), 0)
+    assert(g.payload == unhex("01"), "the packet opened to something other than a PING")
+end rfc_9001_a5_chacha20_short_header_byte_for_byte
+
+@test
+rfc_9001_a5_key_update_secret()
+    val keys = packet_keys(Suite.ChaCha20Poly1305Sha256, a5_secret().view()).unwrap()
+    val next = keys.updated().unwrap()
+
+    assert(next.secret == unhex("1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9"), "the key-update secret is not the RFC's")
+    assert(next.iv == label(next.secret.view(), "quic iv", 12), "the updated IV is not derived from the updated secret")
+    assert(next.iv != keys.iv, "the IV did not change with the key")
+end rfc_9001_a5_key_update_secret
+
+@test
+rfc_9001_a5_every_byte_and_key_byte_matters()
+    val keys = packet_keys(Suite.ChaCha20Poly1305Sha256, a5_secret().view()).unwrap()
+
+    every_byte_matters(keys, a5_packet().view(), 0, Some(a5_pn - 1))
+    every_key_byte_matters(Suite.ChaCha20Poly1305Sha256, unhex("c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8").view(), unhex("e0459b3474bdd0e44a41c144").view(), unhex("25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4").view(), a5_packet().view(), 0, Some(a5_pn - 1))
+
+    // A secret one byte different makes keys that do not open it.
+    for i in 0..<32
+        var s = a5_secret()
+
+        s[i] = s[i] ^ 0x01
+
+        assert(got(packet_keys(Suite.ChaCha20Poly1305Sha256, s.view()).unwrap(), a5_packet().view(), 0, Some(a5_pn - 1)).is_none(), s"byte ${i} of the secret was changed and the packet still opened")
+end rfc_9001_a5_every_byte_and_key_byte_matters
+
+// -- key update --------------------------------------------------------------------------------------------
+
+private pattern(n: usize, seed: u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    for i in 0..<n
+        out.push(u8(i) *% 31 +% seed)
+
+    out
+end pattern
+
+private short_packet(keys: &PacketKeys, phase: bool, pn: u62, payload: []const u8) -> Buf[u8]
+    var store = [u8(0); 128]
+    var e = encoder(store)
+    val m = begin_short(&e, cid_of(pattern(8, 3)), false, phase, pn, 2).unwrap()
+
+    assert(e.put_bytes(payload), "the payload did not fit")
+
+    keys.seal(&e, m, pn).unwrap()
+
+    joined(e.written(), "".bytes)
+end short_packet
+
+// Three generations of keys on each side for each suite. A packet sealed in generation `g`, with the
+// Key Phase bit `g` odd, unmasks under the first generation's header-protection key (which never
+// changes), shows its phase, and opens under generation `g` on the other side and no other.
+@test
+key_update_round_trips_for_every_suite()
+    for suite in [Suite.Aes128GcmSha256, Suite.Aes256GcmSha384, Suite.ChaCha20Poly1305Sha256]
+        val secret = pattern(suite_secret_len(suite), 7)
+        val tx0 = packet_keys(suite, secret.view()).unwrap()
+        val rx0 = packet_keys(suite, secret.view()).unwrap()
+        val tx1 = tx0.updated().unwrap()
+        val rx1 = rx0.updated().unwrap()
+        val tx = [tx0, tx1, tx1.updated().unwrap()]
+        val rx = [rx0, rx1, rx1.updated().unwrap()]
+
+        assert_eq(tx1.secret.len(), suite_secret_len(suite))
+        assert(tx1.secret != tx0.secret && tx[2].secret != tx1.secret, s"${suite}: the secret did not move on")
+        assert(rx[2].secret == tx[2].secret, s"${suite}: the two sides' second updates differ")
+
+        for g in 0..<3
+            val pn = u62(100 + g)
+            var packet = short_packet(tx[g], g % 2 == 1, pn, "hello, next phase".bytes)
+            val u = rx0.unmask(packet.view_mut(), 9, Some(pn - 1)).unwrap()
+
+            assert_eq(u.pn, pn)
+            assert(u.key_phase() == (g % 2 == 1), s"${suite}: generation ${g} carries the wrong key phase")
+
+            for other in 0..<3
+                var copy = joined(packet.view(), "".bytes)
+                val n = rx[other].open(copy.view_mut(), u)
+
+                if other == g
+                    assert(n == Some(usize(17)), s"${suite}: generation ${g} did not open under its own keys")
+                    assert(copy.view()[u.header_len..<u.header_len + 17] == "hello, next phase".bytes, s"${suite}: generation ${g} opened to something else")
+                else
+                    assert(n.is_none(), s"${suite}: generation ${g} opened under generation ${other}")
+end key_update_round_trips_for_every_suite
+
+// -- which bits header protection covers -----------------------------------------------------------------
+
+// RFC 9001 §5.4.1: four bits of a long header's first byte and five of a short one's. Every RFC
+// vector's mask has bit 0x10 clear, so none of them tells the two apart; many packets do. The bits
+// left in the clear never change, the protected ones each change in some packet, and every packet
+// still opens.
+@test
+header_protection_covers_four_bits_long_and_five_short()
+    val keys = packet_keys(Suite.Aes128GcmSha256, pattern(32, 11).view()).unwrap()
+    var long_seen = u8(0)
+    var short_seen = u8(0)
+
+    for pn in 0..<200
+        var store = [u8(0); 128]
+        var e = encoder(store)
+        val m = begin_long(&e, Handshake, QUIC_V1, cid_of(pattern(8, 1)), cid_of(pattern(4, 2)), "".bytes, u62(pn), 4).unwrap()
+        val before = e.out[0]
+
+        assert(e.put_bytes(pattern(20, 0).view()), "the payload did not fit")
+
+        keys.seal(&e, m, u62(pn)).unwrap()
+
+        assert_eq(e.out[0] & 0xf0, before & 0xf0)
+        long_seen = long_seen | (e.out[0] ^ before)
+
+        assert(got(keys, e.written(), 0, None).is_some(), s"long packet ${pn} did not open")
+
+        var s = [u8(0); 128]
+        var f = encoder(s)
+        val sm = begin_short(&f, cid_of(pattern(8, 1)), true, false, u62(pn), 4).unwrap()
+        val sbefore = f.out[0]
+
+        assert(f.put_bytes(pattern(20, 0).view()), "the payload did not fit")
+
+        keys.seal(&f, sm, u62(pn)).unwrap()
+
+        assert_eq(f.out[0] & 0xe0, sbefore & 0xe0)
+        short_seen = short_seen | (f.out[0] ^ sbefore)
+
+        val largest: Option[u62] = if pn == 0 then None else Some(u62(pn - 1))
+
+        assert(got(keys, f.written(), 8, largest).is_some(), s"short packet ${pn} did not open")
+
+    assert_eq(long_seen, 0x0f)
+    assert_eq(short_seen, 0x1f)
+end header_protection_covers_four_bits_long_and_five_short
+
+// -- what is refused -------------------------------------------------------------------------------------
+
+@test
+a_short_payload_is_padded_for_the_sample()
+    val keys = packet_keys(Suite.Aes128GcmSha256, pattern(32, 1).view()).unwrap()
+    var store = [u8(0); 64]
+    var e = encoder(store)
+    val m = begin_short(&e, empty_cid(), false, false, 5, 1).unwrap()
+
+    assert(e.put_u8(0x01), "the PING did not fit")
+
+    keys.seal(&e, m, 5).unwrap()
+
+    // One byte of packet number and three of payload are the four the sample needs.
+    assert_eq(e.pos, 1 + 4 + PACKET_TAG_LEN)
+
+    val g = got(keys, e.written(), 0, Some(4)).unwrap()
+
+    assert(g.payload == unhex("010000"), "the padding is not PADDING frames after the PING")
+end a_short_payload_is_padded_for_the_sample
+
+@test
+no_room_and_too_short_are_refused()
+    val keys = packet_keys(Suite.Aes128GcmSha256, pattern(32, 1).view()).unwrap()
+
+    // Room for the header and payload, but not the tag.
+    var store = [u8(0); 20]
+    var e = encoder(store)
+    val m = begin_short(&e, empty_cid(), false, false, 5, 4).unwrap()
+
+    assert(e.put_bytes(pattern(8, 0).view()), "the payload did not fit")
+    assert(keys.seal(&e, m, 5) == Err(NoRoom), "a packet was sealed with no room for its tag")
+
+    // No room for the padding either.
+    var tight = [u8(0); 2]
+    var t = encoder(tight)
+    val tm = begin_short(&t, empty_cid(), false, false, 5, 1).unwrap()
+
+    assert(keys.seal(&t, tm, 5) == Err(NoRoom), "a packet was padded past the buffer")
+
+    // `protect` on a packet whose sample would run past it changes nothing.
+    var short = pattern(1 + 1 + 2 + 16, 9)
+    val before = joined(short.view(), "".bytes)
+
+    short[0] = 0x40
+
+    val first = short[0]
+
+    assert(keys.protect(short.view_mut(), 1, 5) == Err(TooShort), "a packet too short to sample was protected")
+    assert(short[0] == first && short.view()[1..] == before.view()[1..], "a refused packet was changed")
+    assert(keys.protect(short.view_mut(), 0, 5) == Err(TooShort), "a packet number at offset 0 was taken")
+
+    // `unmask` on one too short to sample answers nothing and changes nothing.
+    val copy = joined(short.view(), "".bytes)
+
+    assert(keys.unmask(short.view_mut(), 1, None).is_none(), "a packet too short to sample was unmasked")
+    assert(short == copy, "a packet too short to unmask was changed")
+    assert(keys.unmask(short.view_mut(), 0, None).is_none(), "a packet number at offset 0 was taken")
+end no_room_and_too_short_are_refused
+
+@test
+suite_parameters_are_rfc_9001s()
+    assert_eq(suite_key_len(Suite.Aes128GcmSha256), 16)
+    assert_eq(suite_key_len(Suite.Aes256GcmSha384), 32)
+    assert_eq(suite_key_len(Suite.ChaCha20Poly1305Sha256), 32)
+    assert_eq(suite_secret_len(Suite.Aes256GcmSha384), 48)
+    assert_eq(suite_secret_len(Suite.ChaCha20Poly1305Sha256), 32)
+    assert(suite_digest(Suite.Aes256GcmSha384) == Digest.Sha384, "AES-256-GCM's hash is not SHA-384")
+    assert(suite_digest(Suite.Aes128GcmSha256) == Digest.Sha256, "AES-128-GCM's hash is not SHA-256")
+
+    // A secret of the wrong length for the suite's hash is refused by HKDF-Expand.
+    assert(packet_keys(Suite.Aes256GcmSha384, pattern(32, 0).view()).is_err(), "a 32-byte secret was taken for SHA-384")
+    assert(packet_keys(Suite.Aes256GcmSha384, pattern(48, 0).view()).is_ok(), "a 48-byte secret was refused for SHA-384")
+end suite_parameters_are_rfc_9001s

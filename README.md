@@ -21,3 +21,13 @@ bound on how many. `ConnectionId` is up to 20 bytes held inline and can key a `M
 compares in constant time. `transport()` gives the default transport parameters, and its comment
 says where each number comes from. The tests check RFC 9000 Appendix A.1, and seeded property tests
 compare the range sets with a naive model.
+
+Packet protection (RFC 9001 §5) is in place: `initial_keys` derives both ends' Initial keys from the
+client's first Destination Connection ID, `packet_keys` derives a level's keys from a secret TLS
+yields, and a `PacketKeys` seals a packet being built (`seal`) or unprotects one that arrived
+(`unmask` then `open`, or `unprotect`), working in place on the datagram and allocating nothing per
+packet. `updated` derives the next key phase's keys. `retry_integrity_tag`, `retry_is_authentic` and
+`put_sealed_retry` handle the Retry integrity tag. `TokenKey` seals and opens address-validation
+tokens, which bind the client's address and refuse a changed byte or an expired token. The tests
+check RFC 9001 Appendix A.1–A.5 byte for byte, and change every byte of each packet and key to show
+the check can fail.

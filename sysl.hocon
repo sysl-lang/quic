@@ -16,6 +16,12 @@ package {
   sysl = "0.20.1"
 }
 
+// Packet protection, header protection, key derivation and token sealing are OpenSSL's, through the
+// org's binding (`crypto`, `token`).
+dependencies {
+  openssl { git = "github.com/sysl-lang/openssl", version = "0.7.0" }
+}
+
 // **`heap`, because a `RangeSet` grows.** Nothing reaches an operating system: no socket, no clock,
 // no file.
 requires {

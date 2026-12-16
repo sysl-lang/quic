@@ -10,16 +10,31 @@ private nibble(c: u8) -> u8 =
     elif c >= u8('a') && c <= u8('f') then c - u8('a') + 10
     else c - u8('A') + 10
 
-// The bytes a hex string spells, as the RFCs print them.
+// The bytes a hex string spells, as the RFCs print them: spaces and line breaks between the digits
+// are skipped.
 unhex(s: string) -> Buf[u8]
     var out: Buf[u8] = buf()
-    val b = s.bytes
+    var high = u8(0)
+    var odd = false
 
-    for i in 0..<b.len / 2
-        out.push(nibble(b[2 * i]) << 4 | nibble(b[2 * i + 1]))
+    for c in s.bytes
+        if c == u8(' ') || c == u8('\n') then continue
+
+        if odd then out.push(high << 4 | nibble(c)) else high = nibble(c)
+
+        odd = !odd
 
     out
 end unhex
+
+// `a` then `b`, in a fresh buffer.
+joined(a: []const u8, b: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    out.extend(a)
+    out.extend(b)
+    out
+end joined
 
 // `v` encoded by `put_varint` into a fresh buffer.
 encoded(v: u62) -> Buf[u8]

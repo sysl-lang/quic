@@ -1,0 +1,167 @@
+module sh.sysl.quic
+
+// Address-validation tokens (RFC 9000 §8.1): the token a server puts in a Retry packet and the one it
+// hands out in NEW_TOKEN, both sealed under a key only the server holds, so that a client returning
+// one proves it received what was sent to its address.
+//
+// A token is `kind ‖ nonce ‖ AES-256-GCM(issued ‖ odcid)`: one clear byte saying which kind it is,
+// a random 12-byte nonce, then the sealed issue time and Original Destination Connection ID (empty in
+// a NEW_TOKEN token) and the tag. **The client's address is bound in, not carried**: it is
+// authenticated as associated data with the kind byte, so a token opens only for the address it was
+// issued to, and does not show that address to anyone who reads it.
+//
+// The key is derived from the endpoint's static key ("quic token"), which keys stateless-reset tokens
+// as well; the derivation keeps the two uses apart. Tokens are rare, so sealing and opening allocate.
+
+import sh.sysl.openssl.{Aead,Digest, AeadKey, Error, aead_key, hkdf_expand_label, random_bytes, wipe, AEAD_TAG_LEN, AEAD_NONCE_LEN}
+import sysl.buf.{Buf, buf}
+
+enum TokenKind derives Display
+    // Sent in a Retry packet: short-lived, and carrying the Original Destination Connection ID.
+    RetryToken
+    // Sent in a NEW_TOKEN frame, for a later connection.
+    NewToken
+end TokenKind
+
+// Why a token was not taken.
+enum TokenError derives Display
+    // It did not open under this key for this address, or what it holds is not a token.
+    Invalid
+    // It opened, but was issued longer ago than the lifetime allowed, or after `now`.
+    Expired
+end TokenError
+
+// What an authentic, unexpired token says.
+struct ValidToken derives Eq, Display
+    kind: TokenKind
+    // The time it was issued, on the clock `now` was read from.
+    issued: u64
+    // A Retry token's Original Destination Connection ID; empty for a NEW_TOKEN token.
+    odcid: ConnectionId
+
+private kind_byte(kind: TokenKind) -> u8 =
+    kind match
+        RetryToken -> 0x01
+        NewToken -> 0x02
+
+// The kind a token says it is, from its clear first byte, so a server can choose the lifetime to open
+// it with. It is not authenticated until `open` checks it.
+token_kind(token: []const u8) -> Option[TokenKind]
+    if token.len == 0 then return None
+    if token[0] == 0x01 then return Some(RetryToken)
+    if token[0] == 0x02 then return Some(NewToken)
+
+    None
+end token_kind
+
+// The sealed part: the issue time, big-endian, then the ODCID with its one-byte length.
+private val SEALED_MIN: usize = 9
+
+// The shortest token: the kind, the nonce, an issue time with an empty ODCID, and the tag.
+private val TOKEN_MIN: usize = 1 + 12 + SEALED_MIN + 16
+
+// A key sealing and opening address-validation tokens.
+struct TokenKey
+    private aead: &AeadKey
+
+    // A token of `kind` for a client at `address`, issued at `now`, carrying `odcid`, which is empty
+    // for a NEW_TOKEN token. The nonce is random.
+    seal(self, kind: TokenKind, address: []const u8, odcid: ConnectionId, now: u64) -> Result[Buf[u8], Error]
+        var out: Buf[u8] = buf()
+
+        out.push(kind_byte(kind))
+
+        for _ in 0..<AEAD_NONCE_LEN
+            out.push(0)
+
+        random_bytes(out.view_mut()[1..<1 + AEAD_NONCE_LEN])?
+
+        for i in 0..<8
+            out.push(u8(now >> u64(56 - 8 * i) & 0xff))
+
+        out.push(odcid.len)
+        out.extend(odcid.bytes[..<usize(odcid.len)])
+
+        val body = out.len() - 1 - AEAD_NONCE_LEN
+
+        for _ in 0..<AEAD_TAG_LEN
+            out.push(0)
+
+        val aad = associated(out[0], address)
+        val nonce = copied(out.view()[1..<1 + AEAD_NONCE_LEN])
+
+        self.aead.seal_in_place(nonce.view(), aad.view(), out.view_mut()[1 + AEAD_NONCE_LEN..], body)?
+
+        Ok(out)
+    end seal
+
+    // A Retry token for a client at `address` whose first Initial went to `odcid`.
+    seal_retry(self, address: []const u8, odcid: ConnectionId, now: u64) -> Result[Buf[u8], Error] =
+        self.seal(RetryToken, address, odcid, now)
+
+    // A NEW_TOKEN token for a client at `address`.
+    seal_new_token(self, address: []const u8, now: u64) -> Result[Buf[u8], Error] =
+        self.seal(NewToken, address, empty_cid(), now)
+
+    // What `token` says, if it was sealed under this key for `address` and issued no more than
+    // `lifetime` before `now`. `Expired` is a token that authenticates and is too old, or is dated
+    // after `now`; anything else wrong is `Invalid`: a byte changed, another key or address, a
+    // NEW_TOKEN token carrying an ODCID, or a Retry token without one.
+    open(self, token: []const u8, address: []const u8, now: u64, lifetime: u64) -> Result[ValidToken, TokenError]
+        if token.len < TOKEN_MIN then return Err(Invalid)
+
+        val kind = token_kind(token).ok_or(Invalid)?
+        val aad = associated(token[0], address)
+        var sealed = copied(token[1 + AEAD_NONCE_LEN..])
+
+        val n =
+            self.aead.open_in_place(token[1..<1 + AEAD_NONCE_LEN], aad.view(), sealed.view_mut()) match
+                Ok(Some(n)) -> n
+                _ -> return Err(Invalid)
+
+        if n < SEALED_MIN then return Err(Invalid)
+
+        var issued = u64(0)
+
+        for i in 0..<8
+            issued = issued << 8 | u64(sealed[i])
+
+        val cid_len = usize(sealed[8])
+
+        if SEALED_MIN + cid_len != n then return Err(Invalid)
+
+        val odcid = connection_id(sealed.view()[SEALED_MIN..<n]).ok_or(Invalid)?
+
+        if (kind == RetryToken) == odcid.is_empty() then return Err(Invalid)
+        if now < issued || now - issued > lifetime then return Err(Expired)
+
+        Ok(ValidToken(kind, issued, odcid))
+    end open
+end TokenKey
+
+private copied(b: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    out.extend(b)
+    out
+end copied
+
+// The associated data: the kind byte, then the address.
+private associated(kind: u8, address: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    out.push(kind)
+    out.extend(address)
+    out
+end associated
+
+// The token key an endpoint's static key makes: 32 bytes of HKDF-Expand-Label(static_key,
+// "quic token") keying AES-256-GCM. The static key is at least 32 bytes.
+token_key(static_key: []const u8) -> Result[TokenKey, Error]
+    var key = hkdf_expand_label(Digest.Sha256, static_key, "quic token", "".bytes, 32)?
+    val aead = aead_key(Aead.Aes256Gcm, key.view())
+
+    wipe(key.view_mut())
+
+    Ok(TokenKey(aead?))
+end token_key

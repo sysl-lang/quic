@@ -32,7 +32,7 @@ struct QuicError derives Eq, Display
     what: string
 
 // Which end of a connection this is.
-enum Side derives Eq, Display
+enum Side derives Display
     Client
     Server
 
@@ -136,7 +136,7 @@ struct Close derives Eq, Display
     reason: string
     kind: CloseKind
 
-enum CloseKind derives Eq, Display
+enum CloseKind derives Display
     Error
     IdleTimeout
     StatelessReset
@@ -152,7 +152,7 @@ enum Event derives Eq, Display
 end Event
 
 // Where a connection is in its life.
-private[quic] enum Phase derives Eq, Display
+private[quic] enum Phase derives Display
     Open
     // A CONNECTION_CLOSE is to be sent.
     Closing
@@ -517,7 +517,8 @@ struct Connection
 
         // This packet pads the datagram when no packet will follow it: none wants to, or one would
         // not fit after it (a seal may add up to four bytes of its own padding).
-        val last = !later || cap - (e.pos + PACKET_TAG_LEN + 4) < MIN_PACKET_ROOM
+        // A packet that fills the datagram leaves `e.pos + PACKET_TAG_LEN + 4` past `cap`.
+        val last = !later || e.pos + PACKET_TAG_LEN + 4 + MIN_PACKET_ROOM > cap
 
         if *pad && last && e.pos + PACKET_TAG_LEN < MIN_INITIAL_DATAGRAM
             Frame.Padding(MIN_INITIAL_DATAGRAM - PACKET_TAG_LEN - e.pos).put(e)

@@ -12,7 +12,7 @@ import sysl.buf.{Buf, buf}
 // detection and the probe timeout (RFC 9002) are what read the rest of that list.
 
 // One of the three packet-number spaces. 0-RTT and 1-RTT packets share `Data`.
-enum SpaceId derives Eq, Display
+enum SpaceId derives Display
     Initial
     Handshake
     Data

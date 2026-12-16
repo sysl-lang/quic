@@ -96,6 +96,16 @@ private handshake(suite: Option[Suite]) -> Sim
     s
 end handshake
 
+// The index in `s.log` of the server's first datagram. A ClientHello carrying a hybrid
+// post-quantum key share takes two datagrams, so it is not always the second.
+private first_from_server(log: []const Datagram) -> usize
+    for i in 0..<log.len
+        if !log[i].from_client then return i
+
+    assert(false, "the server never sent")
+    0
+end first_from_server
+
 private copy_of(b: []const u8) -> Buf[u8]
     var out: Buf[u8] = buf()
 
@@ -173,12 +183,25 @@ the_simulator_is_deterministic()
 the_handshake_takes_the_round_trips_the_protocol_needs()
     val s = handshake(None)
 
-    // Client Initial; server Initial + Handshake; client Handshake (Finished); server 1-RTT
+    // Client Initials; server Initial + Handshake; client Handshake (Finished); server 1-RTT
     // (HANDSHAKE_DONE). The client is connected after one round trip and confirmed after two.
-    assert_eq(s.log[0].carries, CARRIES_INITIAL)
-    assert(s.log[0].from_client && s.log[0].at == 0, "the client speaks first")
-    assert(!s.log[1].from_client && s.log[1].at == DELAY, "the server answers when the Initial lands")
-    assert_eq(s.log[1].carries, CARRIES_INITIAL | CARRIES_HANDSHAKE)
+    val first = first_from_server(s.log.view())
+
+    assert(first >= 1, "the client speaks first")
+
+    for i in 0..<first
+        assert_eq(s.log[i].carries, CARRIES_INITIAL)
+        assert(s.log[i].at == 0, "the whole ClientHello goes at once")
+
+    assert(s.log[first].at == DELAY, "the server answers when the Initials land")
+    assert(s.log[first].carries & CARRIES_INITIAL != 0, "the server's first datagram carries the ServerHello")
+
+    var flight = 0
+
+    for d in s.log.view()
+        if !d.from_client && d.at == DELAY then flight |= d.carries
+
+    assert_eq(flight, CARRIES_INITIAL | CARRIES_HANDSHAKE)
 
     var confirmed_at: Option[u64] = None
 
@@ -199,7 +222,23 @@ datagrams_carrying_initials_are_padded_to_1200_bytes()
         if d.from_client && d.carries & CARRIES_INITIAL != 0
             assert(d.bytes.len() >= MIN_INITIAL_DATAGRAM, s"a client Initial datagram of ${d.bytes.len()} bytes")
 
-    assert(s.log[1].bytes.len() >= MIN_INITIAL_DATAGRAM, "the server's ack-eliciting Initial datagram is padded")
+    assert(s.log[first_from_server(s.log.view())].bytes.len() >= MIN_INITIAL_DATAGRAM, "the server's ack-eliciting Initial datagram is padded")
+
+@test
+a_packet_filling_the_datagram_leaves_the_next_space_to_the_next_datagram()
+    // OpenSSL's default hybrid key share (X25519MLKEM768) makes the ServerHello over 1100 bytes,
+    // so the server's Initial fills its first datagram while its Handshake flight waits: that
+    // packet must close the datagram, and the Handshake packets follow in datagrams of their own.
+    val s = handshake(None)
+    val first = first_from_server(s.log.view())
+
+    assert_eq(s.log[first].carries, CARRIES_INITIAL)
+    assert_eq(s.log[first].bytes.len(), MIN_INITIAL_DATAGRAM)
+    assert(!s.log[first + 1].from_client && s.log[first + 1].at == DELAY, "the next datagram goes at once")
+    assert(s.log[first + 1].carries & CARRIES_HANDSHAKE != 0, "the Handshake flight follows")
+
+    for d in s.log.view()
+        assert(d.bytes.len() <= MAX_DATAGRAM, "no datagram over the path's size")
 
 // -- key discard ----------------------------------------------------------------------------------
 
@@ -259,13 +298,22 @@ a_packet_of_a_discarded_space_is_dropped_unread()
 
     assert_eq(v.dropped, before + 1)
 
-    // The server's Initial + Handshake datagram, replayed to the client: both packets dropped.
+    // The server's Initial and Handshake datagrams, replayed to the client: every packet dropped.
     val c = s.client
     val was = c.dropped
+    var packets = 0
 
-    s.deliver(false, copy_of(s.log[1].bytes.view()))
+    for i in 0..<sent
+        val carries = s.log[i].carries
 
-    assert_eq(c.dropped, was + 2)
+        if s.log[i].from_client || carries & CARRIES_ONE_RTT != 0 then continue
+        if carries & CARRIES_INITIAL != 0 then packets += 1
+        if carries & CARRIES_HANDSHAKE != 0 then packets += 1
+
+        s.deliver(false, copy_of(s.log[i].bytes.view()))
+
+    assert(packets >= 2, "the server sent an Initial and a Handshake packet")
+    assert_eq(c.dropped, was + packets)
 
     // Neither end answers, and both stay established.
     s.flush()
@@ -303,7 +351,7 @@ private inject(s: *Sim, from_client: bool, payload: []const u8)
     e.set_limit(1200 - PACKET_TAG_LEN)
     from.spaces[2].write_keys.unwrap().seal(&e, m, pn).unwrap()
     from.spaces[2].take_pn()
-    s.deliver(!from_client, copy_of(out[..<e.pos]))
+    s.deliver(from_client, copy_of(out[..<e.pos]))
 end inject
 
 // The `Closed` event a connection has, which it must have.
@@ -383,9 +431,12 @@ no_common_application_protocol_closes_with_the_tls_alert()
     assert(!s.client.is_established() && !s.srv().is_established(), "nothing is established")
     assert(s.client.alpn().is_none(), "no protocol was chosen")
 
-    // The close went out once, in an Initial, and nothing followed it.
-    assert_eq(s.log.len(), 2)
-    assert_eq(s.log[1].carries, CARRIES_INITIAL)
+    // The ClientHello's datagrams, then the close once, in an Initial, and nothing after it.
+    val last = s.log.len() - 1
+    for i in 0..<last
+        assert(s.log[i].from_client, "only the ClientHello came before the close")
+    assert(!s.log[last].from_client, "the server sent the close")
+    assert_eq(s.log[last].carries, CARRIES_INITIAL)
 
 @test
 a_certificate_for_another_host_closes_with_bad_certificate()
@@ -581,9 +632,15 @@ a_fresh_client_has_its_client_hello_queued_and_nothing_else()
     assert(c.deadline().is_none(), "nothing is timed")
     assert(c.transmit(0, out[..<1199]).is_none(), "a buffer under 1200 bytes is refused")
 
-    val n = c.transmit(0, out[..]).unwrap()
-
-    assert_eq(n, MIN_INITIAL_DATAGRAM)
-    assert(c.transmit(0, out[..]).is_none(), "one datagram, then nothing")
+    // A ClientHello carrying a hybrid post-quantum key share is over 1200 bytes, so it may take
+    // more than one datagram; every one of them is an Initial padded to exactly 1200 bytes.
+    val hello = c.spaces[0].crypto_send.queued()
+    var datagrams = 0
+    while c.transmit(0, out[..]) is Some(n)
+        assert_eq(n, MIN_INITIAL_DATAGRAM)
+        datagrams += 1
+    assert(datagrams >= 1, "the ClientHello went out")
+    // A full Initial carries over 1000 bytes of CRYPTO data, so the count is bounded by the size.
+    assert(datagrams <= hello / 1000 + 1, "no datagram beyond the ClientHello")
     assert(!c.spaces[0].crypto_send.has_unsent(), "the ClientHello went")
-    assert_eq(c.spaces[0].sent.len(), 1)
+    assert_eq(c.spaces[0].sent.len(), datagrams)

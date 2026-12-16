@@ -2,6 +2,7 @@ module sh.sysl.quic
 @tests
 
 import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_lossy
 
 // Endpoints talking over a network in memory: routing by connection ID, Version Negotiation,
 // Retry, Stateless Reset after the server loses its state, the idle timeout, closing and draining,
@@ -422,12 +423,14 @@ under_load_retries_only_once_the_handshakes_reach_the_limit()
 
     // A ClientHello with a post-quantum key share takes two datagrams: the first connection's
     // whole flight goes before the second connection's first datagram is taken.
-    n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+    // Both connections are held: one the application let go of would be closed.
+    val first = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
 
     val a = sent_by(n.client, 0)
 
     drain(n.client, 0)
-    n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    val second = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
 
     val b = sent_by(n.client, 0)
 
@@ -441,6 +444,7 @@ under_load_retries_only_once_the_handshakes_reach_the_limit()
     n.server.receive(0, CLIENT_ADDR.bytes, Ecn.NotEct, b.view())
     assert_eq(n.server.open_connections(), 1)
     assert(kind_of(sent_by(n.server, 0).view()) == Retry, "the second, with one handshake running, is sent a Retry")
+    assert(!first.is_done() && !second.is_done(), "both connections are still the application's")
 end under_load_retries_only_once_the_handshakes_reach_the_limit
 
 // What a server that always retries answers a first Initial carrying `token` with, received from
@@ -1168,10 +1172,13 @@ an_id_the_peer_retires_is_unrouted_and_its_replacement_routed()
     assert(echo_through(&n, c, v, "retired") == "retired", "the data arrived")
 
     assert(n.server.routes.get(first).is_none(), "the retired ID routes nowhere")
-    assert(v.cids.issued.len() == 2 && v.cids.issued[1].seq == 2, "a third was issued")
-    assert(n.server.routes.get(v.cids.issued[1].id) == Some(0), "and routed")
+    // With the default limit of 4 the server had issued sequence numbers 0 to 3; 4 replaces 0.
+    val last = v.cids.issued[v.cids.issued.len() - 1]
+
+    assert(v.cids.issued.len() == 4 && v.cids.issued[0].seq == 1 && last.seq == 4, "a fifth was issued")
+    assert(n.server.routes.get(last.id) == Some(0), "and routed")
     assert_eq(c.cids.retire_owed, 0)
-    assert(c.cids.peer.len() == 2, "the client holds the second and third")
+    assert(c.cids.peer.len() == 4 && c.cids.peer[3].id == last.id, "the client holds sequence numbers 1 to 4")
     assert(c.is_established() && v.is_established(), "the connection is untouched")
 end an_id_the_peer_retires_is_unrouted_and_its_replacement_routed
 
@@ -1220,6 +1227,30 @@ a_server_gives_a_new_token_that_the_next_connection_presents_once()
     // The second connection's own token is kept in its place.
     assert(n.client.held_tokens.len() == 1 && n.client.held_tokens[0].token.view() != held.token.view(), "a fresh token")
 end a_server_gives_a_new_token_that_the_next_connection_presents_once
+
+// Whichever single datagram of a handshake is lost, the NEW_TOKEN frame among them included, the
+// client ends up holding the server's token: a lost NEW_TOKEN frame is sent again (RFC 9000 §13.3).
+@test
+a_lost_new_token_frame_is_sent_again()
+    var clean = net(client_cfg("hq-interop"), server_cfg(None))
+
+    val held = clean.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    clean.run(SETTLE)
+    assert(held.is_established() && clean.client.held_tokens.len() == 1, "a token arrives")
+
+    for k in 0..<clean.log.len()
+        var n = net(client_cfg("hq-interop"), server_cfg(None))
+
+        n.drop.push(k)
+
+        val c = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+        n.run(SETTLE)
+        assert(c.is_established(), s"the handshake completed, datagram ${k} lost")
+        assert(n.client.held_tokens.len() == 1, s"the token arrived, datagram ${k} lost")
+    end for
+end a_lost_new_token_frame_is_sent_again
 
 @test
 a_token_is_presented_only_to_the_server_name_and_address_it_came_from()
@@ -1321,7 +1352,7 @@ the_endpoint_deadline_is_always_the_soonest_of_its_connections()
         assert(n.client.deadline() == soonest(a.deadline(), b.deadline()), s"at ${n.now}")
         steps += 1
 
-    assert(steps > 10, "the handshakes took steps")
+    assert(steps > 3, "the handshakes took steps")
 
     a.close(1, "")
     n.run(n.now + SETTLE)

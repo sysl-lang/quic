@@ -252,9 +252,13 @@ after_the_handshake_each_end_holds_an_id_the_other_issued()
     val c = s.client
     val v = s.srv()
 
-    assert(c.cids.peer.len() == 1 && v.cids.peer.len() == 1, "one each, the default limit of 2")
-    assert(c.cids.peer[0].id == v.cids.issued[1].id && c.cids.peer[0].token == v.cids.issued[1].token, "the client holds the server's")
-    assert(v.cids.peer[0].id == c.cids.issued[1].id, "the server holds the client's")
+    // Each end announces the default limit of 4, so each issues three beyond its handshake ID.
+    assert(c.cids.peer.len() == 3 && v.cids.peer.len() == 3, "three each, up to the limit of 4")
+
+    for k in 0..<3
+        assert(c.cids.peer[k].id == v.cids.issued[k + 1].id && c.cids.peer[k].token == v.cids.issued[k + 1].token, "the client holds the server's")
+        assert(v.cids.peer[k].id == c.cids.issued[k + 1].id && v.cids.peer[k].token == c.cids.issued[k + 1].token, "the server holds the client's")
+
     assert(!c.has_cid_frames() && !v.has_cid_frames(), "both frames went")
 end after_the_handshake_each_end_holds_an_id_the_other_issued
 

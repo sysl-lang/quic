@@ -291,4 +291,15 @@ a_stateless_reset_is_recognised_by_the_token_of_the_id_in_use_only()
 
     c.on_new_cid(2, 1, cid_of(0x12, 8), token_of(2)).unwrap()
     assert(c.cids.remote_seq == 1 && c.is_stateless_reset(d[..]), "the token of the ID in use")
+
+    // Moved on to a later ID, the one left behind is no longer matched, though still held.
+    c.on_new_cid(3, 1, cid_of(0x13, 8), token_of(3)).unwrap()
+    c.remote_cid = cid_of(0x13, 8)
+    c.cids.remote_seq = 3
+    assert(!c.is_stateless_reset(d[..]), "the token of an ID held but no longer used")
+
+    for i in 24..<40
+        d[i] = 3
+
+    assert(c.is_stateless_reset(d[..]), "the token of the later ID in use")
 end a_stateless_reset_is_recognised_by_the_token_of_the_id_in_use_only

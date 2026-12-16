@@ -1,0 +1,143 @@
+module sh.sysl.quic
+@tests
+
+import sysl.container.{Map, map}
+
+// Connection IDs and reset tokens: the 20-byte ceiling, equality and hashing over the bytes in use,
+// both wire forms, and truncation.
+
+private bytes_upto(n: usize) -> [21]u8
+    var b = [u8(0); 21]
+
+    for i in 0..<21
+        b[i] = u8(i + 1)
+
+    b
+end bytes_upto
+
+@test
+a_connection_id_holds_zero_to_twenty_bytes_and_no_more()
+    val b = bytes_upto(21)
+
+    for n in 0..20
+        // `var` only because `view` takes `*self`; the ID never changes.
+        var id = connection_id(b[..<n]).unwrap()
+
+        assert_eq(usize(id.len), n)
+        assert(id.view() == b[..<n])
+
+    assert(connection_id(b[..]).is_none(), "21 bytes")
+    assert(empty_cid().is_empty())
+    assert(connection_id(b[..<0]).unwrap() == empty_cid())
+end a_connection_id_holds_zero_to_twenty_bytes_and_no_more
+
+@test
+equality_is_over_the_length_and_the_bytes()
+    val a = connection_id([u8(1), 2, 3, 0]).unwrap()
+    val b = connection_id([u8(1), 2, 3]).unwrap()
+    val c = connection_id([u8(1), 2, 3]).unwrap()
+    val d = connection_id([u8(1), 2, 4]).unwrap()
+
+    assert(b == c)
+    assert(a != b, "a trailing zero byte is part of the ID")
+    assert(b != d)
+    assert(empty_cid() != connection_id([u8(0)]).unwrap())
+    assert_eq(b.hash(), c.hash())
+    assert(a.hash() != b.hash(), "the length is hashed as well as the bytes")
+end equality_is_over_the_length_and_the_bytes
+
+@test
+a_connection_id_keys_a_map()
+    var m: Map[ConnectionId, u32] = map()
+    val b = bytes_upto(21)
+
+    for n in 0..20
+        m.put(connection_id(b[..<n]).unwrap(), u32(n))
+
+    for n in 0..20
+        assert_eq(m.get(connection_id(b[..<n]).unwrap()), Some(u32(n)))
+
+    assert_eq(m.get(connection_id([u8(9)]).unwrap()), None)
+end a_connection_id_keys_a_map
+
+@test
+both_wire_forms_round_trip()
+    val id = connection_id([u8(0xde), 0xad, 0xbe, 0xef]).unwrap()
+    var store = [u8(0); 16]
+    var e = encoder(store)
+
+    assert(id.put_with_len(&e))
+    assert(id.put(&e))
+    assert(empty_cid().put_with_len(&e))
+    assert(store[..<10] == [u8(4), 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0])
+
+    var r = reader(e.written())
+
+    assert(read_cid_with_len(&r) == Some(id))
+    assert(read_cid(&r, 4) == Some(id))
+    assert(read_cid_with_len(&r) == Some(empty_cid()))
+    assert(r.is_empty())
+end both_wire_forms_round_trip
+
+@test
+a_connection_id_with_no_room_writes_nothing()
+    val id = connection_id([u8(1), 2, 3, 4]).unwrap()
+    var store = [u8(0xaa); 4]
+    var e = encoder(store)
+
+    assert(!id.put_with_len(&e), "the length byte fits and the ID does not")
+    assert_eq(e.pos, 0)
+    assert_eq(store[0], 0xaa)
+    assert(id.put(&e))
+end a_connection_id_with_no_room_writes_nothing
+
+@test
+a_truncated_or_overlong_connection_id_reads_as_none_and_moves_nothing()
+    var whole = [u8(0); 9]
+
+    whole[0] = 8
+
+    for cut in 0..<9
+        var r = reader(whole[..<cut])
+
+        assert(read_cid_with_len(&r).is_none())
+        assert_eq(r.pos, 0)
+
+    var r = reader(whole[..])
+
+    assert(read_cid_with_len(&r).is_some())
+
+    var long = [u8(0); 22]
+
+    long[0] = 21
+
+    var q = reader(long)
+
+    assert(read_cid_with_len(&q).is_none(), "a length of 21 is refused even with the bytes there")
+    assert_eq(q.pos, 0)
+    assert(read_cid(&q, 21).is_none())
+    assert_eq(q.pos, 0)
+end a_truncated_or_overlong_connection_id_reads_as_none_and_moves_nothing
+
+@test
+a_reset_token_is_exactly_sixteen_bytes()
+    val b = bytes_upto(21)
+
+    assert(reset_token(b[..<15]).is_none())
+    assert(reset_token(b[..<17]).is_none())
+
+    // `var` only because `view` takes `*self`; the token never changes.
+    var t = reset_token(b[..<16]).unwrap()
+
+    assert(t.view() == b[..<16])
+    assert(t == reset_token(b[..<16]).unwrap())
+
+    var other = b
+
+    other[15] = 0
+
+    assert(t != reset_token(other[..<16]).unwrap(), "the last byte counts")
+    other = b
+    other[0] = 0
+    assert(t != reset_token(other[..<16]).unwrap(), "and the first")
+end a_reset_token_is_exactly_sixteen_bytes

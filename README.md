@@ -11,4 +11,13 @@ with no network at all — drives it.
 
 It is a transport. HTTP/3 and QPACK belong to the HTTP engine above it.
 
-**Nothing is built yet.** The design is [`docs/design.md`](docs/design.md).
+The design is [`docs/design.md`](docs/design.md).
+
+**What exists so far is the codec layer, with no connection on top of it yet.** `Reader` and
+`Encoder` read and write the wire format without allocating, and a read or write past the end
+changes nothing (it answers `None` or `false`). Variable-length integers (RFC 9000 §16) are `u62`,
+and `to_u62` range-checks a `u64` on its way in. `RangeSet` holds sorted, disjoint ranges with a
+bound on how many. `ConnectionId` is up to 20 bytes held inline and can key a `Map`; `ResetToken`
+compares in constant time. `transport()` gives the default transport parameters, and its comment
+says where each number comes from. The tests check RFC 9000 Appendix A.1, and seeded property tests
+compare the range sets with a naive model.

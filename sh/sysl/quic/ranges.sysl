@@ -1,0 +1,146 @@
+module sh.sysl.quic
+
+import sysl.buf.{Buf, buf}
+
+// Sets of `u62` kept as sorted, disjoint, non-adjacent closed ranges.
+//
+// This is what QUIC counts with: the packet numbers a space has received (the ACK frame is this set
+// read from the top), the stream bytes still to send and those acked, the bytes a receive stream
+// holds. Every one of them is a few runs of consecutive numbers, so a range costs two integers
+// however long the run.
+//
+// **Bounded.** A set holds at most `limit` ranges. When an insertion or a removal would leave more,
+// the LOWEST ranges are dropped: an ACK frame reports the newest packets, and a receiver that has
+// lost track of very old ones only re-acknowledges less. A user for whom forgetting is wrong — a
+// stream's acked bytes — sets a limit the flow-control window cannot exceed.
+//
+// The invariants every operation keeps: for consecutive ranges `a` and `b`, `a.lo <= a.hi` and
+// `a.hi + 1 < b.lo`; and `len() <= limit`.
+
+// The closed range `[lo, hi]`.
+struct Range
+    lo: u62
+    hi: u62
+
+impl Eq for Range
+    eq(self, rhs: Range) -> bool = self.lo == rhs.lo && self.hi == rhs.hi
+
+struct RangeSet
+    ranges: Buf[Range]
+    limit: usize
+
+    // How many ranges, not how many numbers.
+    len(self) -> usize = self.ranges.len()
+
+    is_empty(self) -> bool = self.ranges.len() == 0
+
+    // The ranges, lowest first.
+    view(self) -> []const Range = self.ranges.view()
+
+    // The `i`th range, lowest first.
+    at(self, i: usize) -> Range = self.ranges[i]
+
+    min(self) -> Option[u62] = if self.is_empty() then None else Some(self.ranges[0].lo)
+
+    max(self) -> Option[u62] = if self.is_empty() then None else Some(self.ranges[self.len() - 1].hi)
+
+    clear(*self) = self.ranges.clear()
+
+    contains(self, v: u62) -> bool = self.covers(v, v)
+
+    // Whether every number of `[lo, hi]` is in the set; `true` for an empty range (`lo > hi`).
+    covers(self, lo: u62, hi: u62) -> bool
+        if lo > hi then return true
+
+        val i = self.first_reaching(lo)
+
+        i < self.len() && self.ranges[i].lo <= lo && self.ranges[i].hi >= hi
+    end covers
+
+    // Adds `[lo, hi]` (nothing when `lo > hi`), merging what it overlaps or touches. Answers whether
+    // any number in it was not already in the set — for packet numbers, that it is no duplicate.
+    insert(*self, lo: u62, hi: u62) -> bool
+        if lo > hi then return false
+
+        val i = self.first_touching(lo)
+        var j = i
+
+        while j < self.len() && touches_from_above(self.ranges[j].lo, hi)
+            j += 1
+
+        if j == i
+            self.ranges.insert(i, Range(lo, hi))
+            self.trim()
+            return true
+
+        val first = self.ranges[i]
+        val last = self.ranges[j - 1]
+
+        if j - i == 1 && first.lo <= lo && first.hi >= hi then return false
+
+        self.ranges[i] = Range(if first.lo < lo then first.lo else lo, if last.hi > hi then last.hi else hi)
+
+        for _ in i + 1..<j
+            self.ranges.remove(i + 1)
+
+        self.trim()
+        true
+    end insert
+
+    insert_one(*self, v: u62) -> bool = self.insert(v, v)
+
+    // Takes `[lo, hi]` out (nothing when `lo > hi`), splitting a range it falls inside. Answers
+    // whether anything was removed.
+    remove(*self, lo: u62, hi: u62) -> bool
+        if lo > hi then return false
+
+        val i = self.first_reaching(lo)
+        var j = i
+
+        while j < self.len() && self.ranges[j].lo <= hi
+            j += 1
+
+        if j == i then return false
+
+        val first = self.ranges[i]
+        val last = self.ranges[j - 1]
+
+        for _ in i..<j
+            self.ranges.remove(i)
+
+        // `hi + 1` and `lo - 1` cannot wrap: each is only formed where a range lies past it.
+        if last.hi > hi then self.ranges.insert(i, Range(hi + 1, last.hi))
+
+        if first.lo < lo then self.ranges.insert(i, Range(first.lo, lo - 1))
+
+        self.trim()
+        true
+    end remove
+
+    // The first range whose `hi` is at or above `v`, or `len()`.
+    private first_reaching(self, v: u62) -> usize
+        var lo: usize = 0
+        var hi = self.len()
+
+        while lo < hi
+            val mid = lo + (hi - lo) / 2
+
+            if self.ranges[mid].hi >= v then hi = mid else lo = mid + 1
+
+        lo
+    end first_reaching
+
+    // The first range that overlaps a range starting at `v` or ends just below it, or `len()`.
+    private first_touching(self, v: u62) -> usize = if v == 0 then 0 else self.first_reaching(v - 1)
+
+    // Drops the lowest ranges past the limit.
+    private trim(*self)
+        while self.len() > self.limit
+            self.ranges.remove(0)
+end RangeSet
+
+// Whether a range starting at `lo` overlaps or touches one ending at `hi`, without forming `hi + 1`.
+private touches_from_above(lo: u62, hi: u62) -> bool = lo <= hi || lo - 1 == hi
+
+// An empty set holding at most `limit` ranges; a limit of 0 is read as 1.
+range_set(limit: usize) -> RangeSet = RangeSet(buf(), if limit == 0 then 1 else limit)

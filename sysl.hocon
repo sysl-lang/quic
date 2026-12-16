@@ -1,0 +1,23 @@
+// QUIC for sysl — RFC 9000, 9001 and 9002, sans-I/O: it never touches a socket or a clock.
+//
+// This is the block a consumer writes to reach this package:
+//
+//     dependencies {
+//       quic { git = "github.com/sysl-lang/quic", version = "<tag>" }
+//     }
+//
+// The module is `sh.sysl.quic`.
+
+package {
+  name    = "quic"
+  version = "0.0.0"
+
+  // The compiler this is written against.
+  sysl = "0.20.1"
+}
+
+// **`heap`, because a `RangeSet` grows.** Nothing reaches an operating system: no socket, no clock,
+// no file.
+requires {
+  heap = true
+}

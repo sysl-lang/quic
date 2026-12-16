@@ -1,0 +1,282 @@
+module sh.sysl.quic
+@tests
+
+import sysl.rand.{Rng, rng}
+
+// `RangeSet` against a naive model: an array of flags over a window of 200 numbers, with the
+// bound applied to it by hand. Every operation is checked for membership of every number in the
+// window, for the representation's invariants, and for what it answers.
+//
+// The window sits at 0 and again at the top of the `u62` range, so the `lo - 1` and `hi + 1` that
+// touching ranges need are exercised where they would wrap.
+
+private val WINDOW: usize = 200
+
+// The invariants: sorted, each range the right way round, consecutive ranges neither overlapping nor
+// touching, and no more of them than the limit.
+private check_shape(s: RangeSet, why: string)
+    assert(s.len() <= s.limit, why)
+
+    for i in 0..<s.len()
+        val r = s.at(i)
+
+        assert(r.lo <= r.hi, why)
+
+        if i > 0 then assert(u64(s.at(i - 1).hi) + 1 < u64(r.lo), why)
+end check_shape
+
+private struct Model
+    base: u62
+    flags: [200]bool
+    limit: usize
+
+    // How many runs of set flags there are.
+    runs(self) -> usize
+        var n: usize = 0
+
+        for i in 0..<WINDOW
+            if self.flags[i] && (i == 0 || !self.flags[i - 1]) then n += 1
+
+        n
+    end runs
+
+    // Clears the lowest runs until no more than `limit` remain, as the set's bound does.
+    trim(*self)
+        var i: usize = 0
+
+        while self.runs() > self.limit
+            while !self.flags[i]
+                i += 1
+
+            while i < WINDOW && self.flags[i]
+                self.flags[i] = false
+                i += 1
+    end trim
+
+    insert(*self, lo: usize, hi: usize) -> bool
+        var fresh = false
+
+        for i in lo..hi
+            fresh = fresh || !self.flags[i]
+            self.flags[i] = true
+
+        self.trim()
+        fresh
+    end insert
+
+    remove(*self, lo: usize, hi: usize) -> bool
+        var gone = false
+
+        for i in lo..hi
+            gone = gone || self.flags[i]
+            self.flags[i] = false
+
+        self.trim()
+        gone
+    end remove
+end Model
+
+private agree(s: RangeSet, m: Model, why: string)
+    check_shape(s, why)
+    assert_eq(s.len(), m.runs(), why)
+
+    var lowest: Option[u62] = None
+    var highest: Option[u62] = None
+
+    for i in 0..<WINDOW
+        val v = m.base + u62(i)
+
+        assert_eq(s.contains(v), m.flags[i], why)
+
+        if m.flags[i]
+            if lowest.is_none() then lowest = Some(v)
+            highest = Some(v)
+
+    assert_eq(s.min(), lowest, why)
+    assert_eq(s.max(), highest, why)
+end agree
+
+// A range in the window, short more often than long, and now and then the wrong way round.
+private draw(g: *Rng) -> (usize, usize)
+    val lo = usize(g.below(u64(WINDOW)))
+    val span = if g.below(4) == 0 then usize(g.below(60)) else usize(g.below(6))
+    val hi = if lo + span >= WINDOW then WINDOW - 1 else lo + span
+
+    if g.below(20) == 0 then (hi, lo) else (lo, hi)
+end draw
+
+private run_against_model(seed: u64, base: u62, limit: usize, steps: int)
+    var g = rng(seed, 7)
+    var s = range_set(limit)
+    var m = Model(base, [false; 200], limit)
+
+    for step in 0..<steps
+        val (lo, hi) = draw(&g)
+        val inserting = g.below(3) != 0
+        val why = s"seed ${seed} step ${step}: ${if inserting then "insert" else "remove"} [${lo}, ${hi}]"
+
+        if lo > hi
+            // An empty range changes nothing and answers false.
+            val got = if inserting then s.insert(base + u62(lo), base + u62(hi)) else s.remove(base + u62(lo), base + u62(hi))
+
+            assert(!got, why)
+        elif inserting
+            assert_eq(s.insert(base + u62(lo), base + u62(hi)), m.insert(lo, hi), why)
+        else
+            assert_eq(s.remove(base + u62(lo), base + u62(hi)), m.remove(lo, hi), why)
+
+        agree(s, m, why)
+
+        // `covers` of a random range against the model.
+        val (a, b) = draw(&g)
+
+        if a <= b
+            var all = true
+
+            for i in a..b
+                all = all && m.flags[i]
+
+            assert_eq(s.covers(base + u62(a), base + u62(b)), all, why)
+        else
+            assert(s.covers(base + u62(a), base + u62(b)), "an empty range is covered")
+end run_against_model
+
+@test
+unbounded_operations_agree_with_the_model_at_zero()
+    for seed in 1..10u64
+        run_against_model(seed, 0, 1000, 400)
+end unbounded_operations_agree_with_the_model_at_zero
+
+@test
+unbounded_operations_agree_with_the_model_at_the_top_of_u62()
+    for seed in 11..20u64
+        run_against_model(seed, MAX_VARINT - u62(WINDOW - 1), 1000, 400)
+end unbounded_operations_agree_with_the_model_at_the_top_of_u62
+
+@test
+a_bound_drops_the_lowest_ranges_as_the_model_does()
+    for limit in [usize(1), 2, 3, 5, 8]
+        run_against_model(100 + u64(limit), 0, limit, 400)
+        run_against_model(200 + u64(limit), MAX_VARINT - u62(WINDOW - 1), limit, 400)
+end a_bound_drops_the_lowest_ranges_as_the_model_does
+
+// -- The cases by name, so a failure says which ---------------------------------------------------------
+
+private ranges_of(s: RangeSet) -> string
+    var out = ""
+
+    for r in s.view()
+        out += s"[${r.lo},${r.hi}]"
+
+    out
+end ranges_of
+
+@test
+touching_ranges_merge_and_a_gap_of_one_does_not()
+    var s = range_set(10)
+
+    assert(s.insert(10, 19))
+    assert(s.insert(20, 29), "touching above")
+    assert(s.insert(0, 9), "touching below")
+    assert_eq(ranges_of(s), "[0,29]")
+
+    assert(s.insert(31, 40), "a gap of one number")
+    assert_eq(ranges_of(s), "[0,29][31,40]")
+
+    assert(s.insert_one(30), "filling the gap joins both")
+    assert_eq(ranges_of(s), "[0,40]")
+end touching_ranges_merge_and_a_gap_of_one_does_not
+
+@test
+an_insertion_spanning_several_ranges_collapses_them()
+    var s = range_set(10)
+
+    for v in [u62(2), 5, 8, 11]
+        s.insert_one(v)
+
+    assert(s.insert(4, 9))
+    assert_eq(ranges_of(s), "[2,2][4,9][11,11]")
+    assert(s.insert(0, 20))
+    assert_eq(ranges_of(s), "[0,20]")
+end an_insertion_spanning_several_ranges_collapses_them
+
+@test
+a_duplicate_answers_false_and_changes_nothing()
+    var s = range_set(10)
+
+    s.insert(10, 20)
+    assert(!s.insert(10, 20))
+    assert(!s.insert(12, 18))
+    assert(!s.insert_one(20))
+    assert(s.insert(15, 21), "one new number is enough")
+    assert_eq(ranges_of(s), "[10,21]")
+end a_duplicate_answers_false_and_changes_nothing
+
+@test
+a_removal_splits_trims_and_deletes()
+    var s = range_set(10)
+
+    s.insert(0, 100)
+    assert(s.remove(40, 59))
+    assert_eq(ranges_of(s), "[0,39][60,100]", "split")
+    assert(s.remove(0, 9))
+    assert_eq(ranges_of(s), "[10,39][60,100]", "trimmed below")
+    assert(s.remove(90, 200))
+    assert_eq(ranges_of(s), "[10,39][60,89]", "trimmed above")
+    assert(!s.remove(40, 59), "nothing there")
+    assert(s.remove(0, 1000))
+    assert(s.is_empty())
+    assert_eq(s.min(), None)
+    assert_eq(s.max(), None)
+end a_removal_splits_trims_and_deletes
+
+@test
+the_ends_of_the_u62_range_neither_wrap_nor_trap()
+    var s = range_set(10)
+
+    assert(s.insert(MAX_VARINT, MAX_VARINT))
+    assert(s.insert(0, 0))
+    assert(s.insert(MAX_VARINT - 1, MAX_VARINT - 1), "touches the top from below")
+    assert(s.insert(1, 1), "touches zero from above")
+    assert_eq(s.len(), 2)
+    assert_eq(s.max(), Some(MAX_VARINT))
+    assert(s.covers(MAX_VARINT - 1, MAX_VARINT))
+    assert(s.remove(MAX_VARINT, MAX_VARINT))
+    assert(s.remove(0, 0))
+    assert_eq(ranges_of(s), s"[1,1][${MAX_VARINT - 1},${MAX_VARINT - 1}]")
+    assert(s.insert(0, MAX_VARINT), "the whole domain")
+    assert_eq(s.len(), 1)
+    assert(s.remove(1, MAX_VARINT - 1))
+    assert_eq(s.len(), 2, "a split of the whole domain leaves both ends")
+end the_ends_of_the_u62_range_neither_wrap_nor_trap
+
+@test
+a_split_past_the_bound_forgets_the_lowest_range()
+    var s = range_set(2)
+
+    s.insert(0, 9)
+    s.insert(20, 29)
+    assert(s.remove(24, 25))
+    assert_eq(ranges_of(s), "[20,23][26,29]")
+    assert(!s.contains(5), "the oldest range is the one let go")
+end a_split_past_the_bound_forgets_the_lowest_range
+
+@test
+a_limit_of_zero_is_read_as_one()
+    var s = range_set(0)
+
+    s.insert_one(1)
+    s.insert_one(3)
+    assert_eq(ranges_of(s), "[3,3]")
+end a_limit_of_zero_is_read_as_one
+
+@test
+clear_empties_and_keeps_the_limit()
+    var s = range_set(3)
+
+    s.insert(0, 4)
+    s.clear()
+    assert(s.is_empty())
+    assert_eq(s.limit, 3)
+    assert(s.insert(0, 4))
+end clear_empties_and_keeps_the_limit

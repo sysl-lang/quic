@@ -1,0 +1,219 @@
+module sh.sysl.quic
+@tests
+
+import sysl.buf.Buf
+import sysl.rand.rng
+
+// Variable-length integers against RFC 9000 Appendix A.1, every length boundary, and every way the
+// input can end too soon.
+
+// Decodes all of `b` as one varint, insisting it used every byte.
+private decode_all(b: []const u8) -> Option[u62]
+    var r = reader(b)
+    val v = r.varint()
+
+    if v.is_some() then assert_eq(r.remaining(), 0, "a varint is read to its last byte")
+
+    v
+end decode_all
+
+// -- RFC 9000 Appendix A.1 ----------------------------------------------------------------------------
+
+@test
+rfc_9000_a1_decodes_the_four_examples()
+    assert_eq(decode_all(unhex("c2197c5eff14e88c").view()), Some(u62(151288809941952652)), "8 bytes")
+    assert_eq(decode_all(unhex("9d7f3e7d").view()), Some(u62(494878333)), "4 bytes")
+    assert_eq(decode_all(unhex("7bbd").view()), Some(u62(15293)), "2 bytes")
+    assert_eq(decode_all(unhex("25").view()), Some(u62(37)), "1 byte")
+end rfc_9000_a1_decodes_the_four_examples
+
+// "the two-byte sequence 0x40 0x25 also decodes to 37": a longer encoding than needed is accepted.
+@test
+rfc_9000_a1_accepts_37_on_two_bytes()
+    assert_eq(decode_all(unhex("4025").view()), Some(u62(37)))
+    assert_eq(decode_all(unhex("80000025").view()), Some(u62(37)), "and on four")
+    assert_eq(decode_all(unhex("c000000000000025").view()), Some(u62(37)), "and on eight")
+end rfc_9000_a1_accepts_37_on_two_bytes
+
+@test
+rfc_9000_a1_encodes_the_four_examples_at_their_shortest()
+    assert(encoded(151288809941952652) == unhex("c2197c5eff14e88c"), "8 bytes")
+    assert(encoded(494878333) == unhex("9d7f3e7d"), "4 bytes")
+    assert(encoded(15293) == unhex("7bbd"), "2 bytes")
+    assert(encoded(37) == unhex("25"), "1 byte")
+end rfc_9000_a1_encodes_the_four_examples_at_their_shortest
+
+// -- Length boundaries --------------------------------------------------------------------------------
+
+private struct Edge
+    value: u62
+    hex: string
+
+// Each length's least and greatest value, written out by hand from §16's table.
+private edges() -> [8]Edge = [
+    Edge(0, "00"),
+    Edge(63, "3f"),
+    Edge(64, "4040"),
+    Edge(16383, "7fff"),
+    Edge(16384, "80004000"),
+    Edge(1073741823, "bfffffff"),
+    Edge(1073741824, "c000000040000000"),
+    Edge(4611686018427387903, "ffffffffffffffff")]
+
+@test
+every_length_boundary_encodes_exactly_and_round_trips()
+    for e in edges()
+        val want = unhex(e.hex)
+
+        assert_eq(varint_len(e.value), want.len(), e.hex)
+        assert_eq(varint_len_of(want[0]), want.len(), e.hex)
+        assert(encoded(e.value) == want, e.hex)
+        assert_eq(decode_all(want.view()), Some(e.value), e.hex)
+end every_length_boundary_encodes_exactly_and_round_trips
+
+@test
+the_largest_varint_is_two_to_the_62_less_one()
+    assert_eq(u64(MAX_VARINT), (u64(1) << 62) - 1)
+    assert_eq(varint_len(MAX_VARINT), 8)
+end the_largest_varint_is_two_to_the_62_less_one
+
+// -- The u62 range check ------------------------------------------------------------------------------
+
+@test
+to_u62_takes_everything_below_two_to_the_62_and_refuses_the_rest()
+    assert_eq(to_u62(0), Some(u62(0)))
+    assert_eq(to_u62((u64(1) << 62) - 1), Some(MAX_VARINT))
+    assert_eq(to_u62(u64(1) << 62), None, "2^62 is refused, not truncated to 0")
+    assert_eq(to_u62((u64(1) << 62) + 37), None, "nor to 37")
+    assert_eq(to_u62(u64(1) << 63), None)
+    assert_eq(to_u62(0xffffffffffffffff), None)
+end to_u62_takes_everything_below_two_to_the_62_and_refuses_the_rest
+
+// -- Chosen lengths -----------------------------------------------------------------------------------
+
+@test
+a_sized_varint_is_written_on_exactly_that_many_bytes()
+    var store = [u8(0); 16]
+    var e = encoder(store)
+
+    assert(e.put_varint_sized(37, 1))
+    assert(e.put_varint_sized(37, 2))
+    assert(e.put_varint_sized(37, 4))
+    assert(e.put_varint_sized(37, 8))
+    assert_eq(e.pos, 15)
+
+    var r = reader(e.written())
+
+    for _ in 0..<4
+        assert_eq(r.varint(), Some(u62(37)))
+
+    assert(r.is_empty())
+end a_sized_varint_is_written_on_exactly_that_many_bytes
+
+@test
+a_sized_varint_refuses_a_length_too_short_or_not_a_varint_length()
+    var store = [u8(0xaa); 16]
+    var e = encoder(store)
+
+    assert(!e.put_varint_sized(64, 1), "64 needs two bytes")
+    assert(!e.put_varint_sized(16384, 2), "16384 needs four")
+    assert(!e.put_varint_sized(1073741824, 4), "2^30 needs eight")
+
+    for len in [usize(0), 3, 5, 6, 7, 9, 16]
+        assert(!e.put_varint_sized(1, len), "not 1, 2, 4 or 8")
+
+    assert_eq(e.pos, 0, "a refusal writes nothing")
+    assert_eq(store[0], 0xaa, "not even the first byte")
+end a_sized_varint_refuses_a_length_too_short_or_not_a_varint_length
+
+@test
+a_varint_with_no_room_writes_nothing()
+    for e in edges()
+        val n = varint_len(e.value)
+        var store = [u8(0xaa); 8]
+        var w = encoder(store)
+
+        w.set_limit(n - 1)
+        assert(!w.put_varint(e.value), e.hex)
+        assert_eq(w.pos, 0, e.hex)
+        assert_eq(store[0], 0xaa, e.hex)
+
+        w.set_limit(n)
+        assert(w.put_varint(e.value), e.hex)
+        assert_eq(w.remaining(), 0, e.hex)
+end a_varint_with_no_room_writes_nothing
+
+// -- Truncation ---------------------------------------------------------------------------------------
+
+@test
+every_proper_prefix_of_a_varint_reads_as_none_and_moves_nothing()
+    for e in edges()
+        val whole = unhex(e.hex)
+
+        for cut in 0..<whole.len()
+            var r = reader(whole.view()[..<cut])
+
+            assert_eq(r.varint(), None, e.hex)
+            assert_eq(r.pos, 0, e.hex)
+end every_proper_prefix_of_a_varint_reads_as_none_and_moves_nothing
+
+@test
+a_varint_cut_short_after_others_leaves_the_reader_after_the_last_whole_one()
+    val b = unhex("257bbd9d7f3e7dc2197c5eff14e88c")
+
+    for cut in 0..<b.len()
+        var r = reader(b.view()[..<cut])
+        var read = 0
+
+        while r.varint().is_some()
+            read += 1
+
+        val ends = [usize(0), 1, 3, 7, 15]
+
+        assert_eq(r.pos, ends[read], "the reader stops at the last whole varint")
+        assert(read < 4, "the cut always falls inside the fourth")
+end a_varint_cut_short_after_others_leaves_the_reader_after_the_last_whole_one
+
+// Seeded: random values at every length round trip, and random bytes read as varints never trap and
+// agree with a reading done by hand.
+@test
+random_values_round_trip_and_random_bytes_decode_like_the_definition()
+    var g = rng(9000, 1)
+
+    for _ in 0..<20000
+        // A length first, so each of the four is drawn equally often.
+        val bits = [u64(6), 14, 30, 62][usize(g.below(4))]
+        val v = u62(g.next_u64() & ((u64(1) << bits) - 1))
+        val b = encoded(v)
+
+        assert_eq(b.len(), varint_len(v))
+        assert_eq(decode_all(b.view()), Some(v))
+
+    var junk = [u8(0); 9]
+
+    for _ in 0..<20000
+        val n = usize(g.below(10))
+
+        for i in 0..<n
+            junk[i] = u8(g.next_u32() & 0xff)
+
+        var r = reader(junk[..<n])
+        val got = r.varint()
+
+        if n == 0
+            assert_eq(got, None)
+        else
+            val len = usize(1) << usize(junk[0] >> 6)
+
+            if len > n
+                assert_eq(got, None)
+                assert_eq(r.pos, 0)
+            else
+                var want = u64(junk[0] & 0x3f)
+
+                for i in 1..<len
+                    want = want << 8 | u64(junk[i])
+
+                assert_eq(got, Some(u62(want)))
+                assert_eq(r.pos, len)
+end random_values_round_trip_and_random_bytes_decode_like_the_definition

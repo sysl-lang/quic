@@ -1,0 +1,44 @@
+module sh.sysl.quic
+@tests
+
+// `transport()` answers the numbers its docstring states.
+
+@test
+the_transport_defaults_are_the_documented_ones()
+    val t = transport()
+
+    assert_eq(t.max_idle_timeout_ms, 30000)
+    assert_eq(t.max_udp_payload_size, 1472)
+    assert_eq(t.initial_max_data, 16777216)
+    assert_eq(t.initial_max_stream_data_bidi_local, 1048576)
+    assert_eq(t.initial_max_stream_data_bidi_remote, 1048576)
+    assert_eq(t.initial_max_stream_data_uni, 1048576)
+    assert_eq(t.initial_max_streams_bidi, 100)
+    assert_eq(t.initial_max_streams_uni, 100)
+    assert_eq(t.ack_delay_exponent, 3)
+    assert_eq(t.max_ack_delay_ms, 25)
+    assert_eq(t.active_connection_id_limit, 4)
+    assert(!t.disable_active_migration)
+    assert_eq(t.max_datagram_frame_size, 0)
+    assert(t.congestion == Cubic)
+    assert_eq(t.initial_rtt_ms, 333)
+    assert(t.ecn)
+    assert(!t.early_data)
+end the_transport_defaults_are_the_documented_ones
+
+// RFC 9000 §18.2's own limits on what may be announced.
+@test
+the_transport_defaults_are_values_the_rfc_allows()
+    val t = transport()
+
+    assert(t.max_udp_payload_size >= 1200 && t.max_udp_payload_size <= 65527)
+    assert(t.ack_delay_exponent <= 20)
+    assert(t.max_ack_delay_ms < 1 << 14)
+    assert(t.active_connection_id_limit >= 2)
+    assert(t.initial_max_streams_bidi <= 1 << 60)
+    assert(t.initial_max_streams_uni <= 1 << 60)
+
+    for v in [t.max_idle_timeout_ms, t.initial_max_data, t.initial_max_stream_data_bidi_local,
+              t.initial_max_stream_data_bidi_remote, t.initial_max_stream_data_uni]
+        assert(to_u62(v).is_some(), "carried as a varint")
+end the_transport_defaults_are_values_the_rfc_allows

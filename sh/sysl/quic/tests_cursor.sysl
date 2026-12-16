@@ -1,0 +1,157 @@
+module sh.sysl.quic
+@tests
+
+import sysl.rand.rng
+
+// `Reader` and `Encoder`: big-endian integers, all-or-nothing reads and writes, the limit, and
+// back-patching a length.
+
+@test
+fixed_width_integers_are_big_endian_both_ways()
+    var store = [u8(0); 7]
+    var e = encoder(store)
+
+    assert(e.put_u8(0x01))
+    assert(e.put_u16(0x0203))
+    assert(e.put_u32(0x04050607))
+    assert(store == [u8(1), 2, 3, 4, 5, 6, 7])
+    assert_eq(e.remaining(), 0)
+
+    var r = reader(store)
+
+    assert_eq(r.u8(), Some(u8(1)))
+    assert_eq(r.u16(), Some(u16(0x0203)))
+    assert_eq(r.u32(), Some(u32(0x04050607)))
+    assert(r.is_empty())
+    assert_eq(r.u8(), None)
+end fixed_width_integers_are_big_endian_both_ways
+
+@test
+a_short_read_answers_none_and_moves_nothing()
+    val data = [u8(1), 2, 3]
+    var r = reader(data)
+
+    assert(r.skip(1))
+    assert_eq(r.u32(), None)
+    assert_eq(r.bytes(3), None)
+    assert(!r.skip(3))
+    assert_eq(r.pos, 1, "every refusal left the position alone")
+    assert_eq(r.u16(), Some(u16(0x0203)))
+    assert_eq(r.u16(), None)
+    assert_eq(r.bytes(0).map(b -> b.len), Some(usize(0)), "zero bytes are there even at the end")
+end a_short_read_answers_none_and_moves_nothing
+
+@test
+bytes_is_a_view_into_the_input()
+    val data = [u8(9), 8, 7, 6]
+    var r = reader(data)
+
+    r.skip(1)
+
+    val b = r.bytes(2).unwrap()
+
+    assert(b == [u8(8), 7])
+    assert(r.rest() == [u8(6)])
+    assert_eq(r.remaining(), 1)
+end bytes_is_a_view_into_the_input
+
+@test
+a_write_past_the_limit_writes_nothing()
+    var store = [u8(0xaa); 8]
+    var e = encoder(store)
+
+    e.set_limit(3)
+    assert(!e.put_u32(1))
+    assert(e.put_u16(0x0102))
+    assert(!e.put_u16(0x0304))
+    assert(!e.put_bytes([u8(5), 6]))
+    assert(e.put_u8(3))
+    assert(!e.put_u8(4))
+    assert_eq(e.pos, 3)
+    assert(store == [u8(1), 2, 3, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa], "nothing past the limit was touched")
+end a_write_past_the_limit_writes_nothing
+
+@test
+set_limit_is_clamped_to_the_slice_and_the_position()
+    var store = [u8(0); 4]
+    var e = encoder(store)
+
+    e.set_limit(100)
+    assert_eq(e.limit, 4)
+    e.put_u16(7)
+    e.set_limit(1)
+    assert_eq(e.limit, 2, "never below what is written")
+    assert_eq(e.remaining(), 0)
+end set_limit_is_clamped_to_the_slice_and_the_position
+
+// How a packet's length field is filled in: reserved as a two-byte varint, then patched.
+@test
+a_reserved_length_is_patched_in_place()
+    var store = [u8(0); 32]
+    var e = encoder(store)
+
+    e.put_u8(0xc3)
+
+    val at = e.pos
+
+    assert(e.put_varint_sized(0, 2))
+    e.put_bytes([u8(1), 2, 3, 4, 5])
+
+    val end_pos = e.pos
+
+    assert(e.patch_varint(at, u62(end_pos - at - 2), 2))
+    assert_eq(e.pos, end_pos, "patching does not move the position")
+
+    var r = reader(e.written())
+
+    r.skip(1)
+    assert_eq(r.varint(), Some(u62(5)))
+    assert_eq(r.remaining(), 5)
+end a_reserved_length_is_patched_in_place
+
+@test
+a_patch_outside_what_is_written_or_too_large_is_refused()
+    var store = [u8(0); 8]
+    var e = encoder(store)
+
+    e.put_varint_sized(0, 2)
+    assert(!e.patch_varint(1, 0, 2), "runs past the position")
+    assert(!e.patch_varint(3, 0, 1), "starts past the position")
+    assert(!e.patch_varint(0, 16384, 2), "does not fit two bytes")
+    assert(store[0] == 0x40 && store[1] == 0, "and nothing was written")
+    assert(e.patch_varint(0, 16383, 2))
+    assert(store[0] == 0x7f && store[1] == 0xff)
+end a_patch_outside_what_is_written_or_too_large_is_refused
+
+// Seeded: random byte strings read with a random mix of every read never trap, and a read either
+// takes all it asked for or nothing.
+@test
+random_reads_of_random_input_never_trap()
+    var g = rng(9000, 2)
+    var data = [u8(0); 32]
+
+    for _ in 0..<5000
+        val n = usize(g.below(33))
+
+        for i in 0..<n
+            data[i] = u8(g.next_u32() & 0xff)
+
+        var r = reader(data[..<n])
+
+        for _ in 0..<12
+            val before = r.pos
+            val want: usize =
+                g.below(6) match
+                    0 -> if r.u8().is_some() then 1 else 0
+                    1 -> if r.u16().is_some() then 2 else 0
+                    2 -> if r.u32().is_some() then 4 else 0
+                    3 -> if r.varint().is_some() then r.pos - before else 0
+                    4 ->
+                        val k = usize(g.below(10))
+
+                        if r.bytes(k).is_some() then k else 0
+                    _ -> if r.skip(3) then 3 else 0
+
+            assert_eq(r.pos, before + want)
+            assert(r.pos <= n)
+end random_reads_of_random_input_never_trap

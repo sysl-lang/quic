@@ -1,0 +1,35 @@
+module sh.sysl.quic
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// What the test files share.
+
+private nibble(c: u8) -> u8 =
+    if c >= u8('0') && c <= u8('9') then c - u8('0')
+    elif c >= u8('a') && c <= u8('f') then c - u8('a') + 10
+    else c - u8('A') + 10
+
+// The bytes a hex string spells, as the RFCs print them.
+unhex(s: string) -> Buf[u8]
+    var out: Buf[u8] = buf()
+    val b = s.bytes
+
+    for i in 0..<b.len / 2
+        out.push(nibble(b[2 * i]) << 4 | nibble(b[2 * i + 1]))
+
+    out
+end unhex
+
+// `v` encoded by `put_varint` into a fresh buffer.
+encoded(v: u62) -> Buf[u8]
+    var store = [u8(0); 8]
+    var e = encoder(store)
+
+    assert(e.put_varint(v), "eight bytes hold any varint")
+
+    var out: Buf[u8] = buf()
+
+    out.extend(e.written())
+    out
+end encoded

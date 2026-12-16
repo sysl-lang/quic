@@ -1,0 +1,81 @@
+module sh.sysl.quic
+
+// The public face of the package: what an endpoint is configured with.
+
+// The congestion controller a connection runs.
+enum Congestion
+    NewReno
+    Cubic
+
+// When a server answers a first Initial with a Retry, making the client prove its address.
+enum RetryPolicy
+    Never
+    Always
+    // Send Retry once this many handshakes are in progress.
+    UnderLoad(handshakes: u32)
+
+// What this end announces in its transport parameters (RFC 9000 §18.2), plus local behaviour.
+// A plain value: build one with `transport()` and change the fields.
+//
+// The integers are `u64` because they cross into avin; every one the protocol carries as a varint is
+// checked to be below 2^62 where a configuration is built from it.
+struct Transport
+    max_idle_timeout_ms: u64
+    max_udp_payload_size: u64
+    initial_max_data: u64
+    initial_max_stream_data_bidi_local: u64
+    initial_max_stream_data_bidi_remote: u64
+    initial_max_stream_data_uni: u64
+    initial_max_streams_bidi: u64
+    initial_max_streams_uni: u64
+    ack_delay_exponent: u64
+    max_ack_delay_ms: u64
+    active_connection_id_limit: u64
+    disable_active_migration: bool
+    // 0 turns DATAGRAM frames off; otherwise the largest frame this end accepts.
+    max_datagram_frame_size: u64
+    congestion: Congestion
+    initial_rtt_ms: u64
+    // ECN marking of what this end sends; reading the peer's marks needs nothing.
+    ecn: bool
+    // 0-RTT: a client sends early data when it resumes; a server accepts it.
+    early_data: bool
+end Transport
+
+// The defaults, chosen to be what the established stacks ship:
+//
+// | field | value | why |
+// |---|---|---|
+// | `max_idle_timeout_ms` | 30 000 | quinn's and MsQuic's default |
+// | `max_udp_payload_size` | 1472 | an Ethernet frame less the IPv4 and UDP headers: a caller receiving into a 1500-byte buffer is never sent more. Raise it with the buffer |
+// | `initial_max_data` | 16 MiB | MsQuic's connection window |
+// | `initial_max_stream_data_*` | 1 MiB | quinn's stream window is 1.25 MB; a power of two near it |
+// | `initial_max_streams_bidi`, `_uni` | 100 each | quinn's default, and HTTP/3's customary 100 concurrent requests |
+// | `ack_delay_exponent` | 3 | the RFC's default (§18.2), so the parameter is never sent |
+// | `max_ack_delay_ms` | 25 | the RFC's default (§18.2) |
+// | `active_connection_id_limit` | 4 | the RFC's floor is 2; two spare IDs let a server follow a client's rebinding and still have one to rotate to |
+// | `disable_active_migration` | false | a server follows a migrating client |
+// | `max_datagram_frame_size` | 0 | DATAGRAM frames off until a caller asks for them (RFC 9221) |
+// | `congestion` | CUBIC | what Linux, quinn and MsQuic run by default (RFC 9438) |
+// | `initial_rtt_ms` | 333 | RFC 9002 §6.2.2's `kInitialRtt` |
+// | `ecn` | true | marking is validated per path and switched off where the path breaks it (RFC 9000 §13.4.2) |
+// | `early_data` | false | 0-RTT data can be replayed; a caller opts in knowing that |
+transport() -> Transport =
+    Transport(
+        max_idle_timeout_ms = 30_000,
+        max_udp_payload_size = 1472,
+        initial_max_data = 16 * 1024 * 1024,
+        initial_max_stream_data_bidi_local = 1024 * 1024,
+        initial_max_stream_data_bidi_remote = 1024 * 1024,
+        initial_max_stream_data_uni = 1024 * 1024,
+        initial_max_streams_bidi = 100,
+        initial_max_streams_uni = 100,
+        ack_delay_exponent = 3,
+        max_ack_delay_ms = 25,
+        active_connection_id_limit = 4,
+        disable_active_migration = false,
+        max_datagram_frame_size = 0,
+        congestion = Cubic,
+        initial_rtt_ms = 333,
+        ecn = true,
+        early_data = false)

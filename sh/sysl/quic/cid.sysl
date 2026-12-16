@@ -1,0 +1,122 @@
+module sh.sysl.quic
+
+// Connection IDs (RFC 9000 §5.1) and stateless reset tokens (§10.3).
+//
+// A connection ID is 0 to 20 bytes in QUIC version 1, so it is held inline: copying one copies 21
+// bytes and allocates nothing, and it can key a `Map` directly. The bytes past its length are always
+// zero, which `connection_id` guarantees and every comparison relies on.
+
+// The longest connection ID version 1 allows (RFC 9000 §17.2).
+val MAX_CID_LEN: usize = 20
+
+// The length of a stateless reset token (RFC 9000 §10.3).
+val RESET_TOKEN_LEN: usize = 16
+
+struct ConnectionId
+    bytes: [20]u8
+    len: u8
+
+    // The ID's bytes, borrowed from where the caller holds it.
+    @views(self)
+    view(*self) -> []const u8 = self.bytes[..<usize(self.len)]
+
+    is_empty(self) -> bool = self.len == 0
+
+    // Writes the ID's bytes alone, as a short header carries it.
+    put(self, e: *Encoder) -> bool = e.put_bytes(self.bytes[..<usize(self.len)])
+
+    // Writes a one-byte length and the bytes, as a long header and NEW_CONNECTION_ID carry it.
+    put_with_len(self, e: *Encoder) -> bool
+        if e.remaining() < 1 + usize(self.len) then return false
+
+        e.put_u8(self.len)
+        e.put_bytes(self.bytes[..<usize(self.len)])
+    end put_with_len
+end ConnectionId
+
+impl Eq for ConnectionId
+    eq(self, rhs: ConnectionId) -> bool = self.len == rhs.len && self.bytes == rhs.bytes
+
+impl Hash for ConnectionId
+    hash(self) -> u64
+        // FNV-1a over the length and the bytes, finished by the library's mixer.
+        var h = 0xcbf29ce484222325u64
+
+        h = (h ^ u64(self.len)) *% 0x100000001b3
+
+        for i in 0..<usize(self.len)
+            h = (h ^ u64(self.bytes[i])) *% 0x100000001b3
+
+        hash_u64(h)
+    end hash
+
+// A connection ID of these bytes, or `None` when there are more than 20.
+connection_id(b: []const u8) -> Option[ConnectionId]
+    if b.len > MAX_CID_LEN then return None
+
+    var id = ConnectionId([0; 20], u8(b.len))
+
+    for i in 0..<b.len
+        id.bytes[i] = b[i]
+
+    Some(id)
+end connection_id
+
+// The empty connection ID, which a client may ask to be addressed by.
+empty_cid() -> ConnectionId = ConnectionId([0; 20], 0)
+
+// Reads a connection ID of a length known from elsewhere — a short header's, at the endpoint's
+// `cid_len`. `None`, and the position unmoved, past the end or above 20 bytes.
+read_cid(r: *Reader, len: usize) -> Option[ConnectionId]
+    if len > MAX_CID_LEN then return None
+
+    r.bytes(len) match
+        Some(b) -> connection_id(b)
+        None -> None
+end read_cid
+
+// Reads a one-byte length and that many bytes, as a long header carries a connection ID. `None`, and
+// the position unmoved, when the input ends first or the length is above 20.
+read_cid_with_len(r: *Reader) -> Option[ConnectionId]
+    val start = r.pos
+
+    r.u8() match
+        Some(n) ->
+            val id = read_cid(r, usize(n))
+
+            if id.is_none() then r.pos = start
+
+            id
+        None -> None
+end read_cid_with_len
+
+// A stateless reset token: 16 bytes bound to one connection ID (RFC 9000 §10.3). Compared in
+// constant time, because a reset token is a secret an off-path attacker would like to learn byte by
+// byte.
+struct ResetToken
+    bytes: [16]u8
+
+    @views(self)
+    view(*self) -> []const u8 = self.bytes[..]
+
+impl Eq for ResetToken
+    eq(self, rhs: ResetToken) -> bool
+        var diff: u8 = 0
+
+        for i in 0..<RESET_TOKEN_LEN
+            diff |= self.bytes[i] ^ rhs.bytes[i]
+
+        diff == 0
+    end eq
+
+// A reset token of these bytes, or `None` unless there are exactly 16.
+reset_token(b: []const u8) -> Option[ResetToken]
+    if b.len != RESET_TOKEN_LEN then return None
+
+    var t = ResetToken([0; 16])
+
+    for i in 0..<RESET_TOKEN_LEN
+        t.bytes[i] = b[i]
+
+    Some(t)
+end reset_token

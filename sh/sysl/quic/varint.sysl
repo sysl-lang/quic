@@ -1,0 +1,67 @@
+module sh.sysl.quic
+
+// Variable-length integers (RFC 9000 §16).
+//
+// The top two bits of the first byte give the length — 1, 2, 4 or 8 bytes — and the other 6, 14, 30
+// or 62 bits hold the value, big-endian. The domain is therefore `u62`, and the type says so: a
+// value that cannot be encoded cannot be passed. Where a `u64` arrives from the public API,
+// `to_u62` is the range check.
+
+// The largest value a varint holds, 2^62 - 1.
+val MAX_VARINT: u62 = 0x3fffffffffffffff
+
+// `v` as a varint's value, or `None` at or above 2^62. A value out of range is refused, never
+// truncated.
+to_u62(v: u64) -> Option[u62] = if v <= u64(MAX_VARINT) then Some(u62(v)) else None
+
+// The shortest encoding of `v`, in bytes.
+varint_len(v: u62) -> usize =
+    if v < 0x40 then 1
+    elif v < 0x4000 then 2
+    elif v < 0x40000000 then 4
+    else 8
+
+// The length of the varint whose first byte is `first`.
+varint_len_of(first: u8) -> usize = usize(1) << usize(first >> 6)
+
+// Reads one varint, or answers `None` and leaves the position alone when the input ends inside it.
+//
+// A value encoded longer than it needs is accepted, as the RFC requires (§16: "values do not need to
+// be encoded on the minimum number of bytes").
+decode_varint(r: *Reader) -> Option[u62]
+    if r.is_empty() then return None
+
+    val len = varint_len_of(r.data[r.pos])
+
+    r.bytes(len) match
+        Some(b) ->
+            var v = u64(b[0] & 0x3f)
+
+            for i in 1..<len
+                v = v << 8 | u64(b[i])
+
+            Some(u62(v))
+        None -> None
+end decode_varint
+
+// Writes `v` on exactly `len` bytes. `false`, and nothing written, when `len` is not 1, 2, 4 or 8,
+// when `v` does not fit in it, or when there is no room.
+encode_varint(e: *Encoder, v: u62, len: usize) -> bool
+    val prefix: u8 =
+        if len == 1 then 0x00
+        elif len == 2 then 0x40
+        elif len == 4 then 0x80
+        elif len == 8 then 0xc0
+        else return false
+
+    if len < varint_len(v) || e.remaining() < len then return false
+
+    val x = u64(v)
+
+    for i in 0..<len
+        e.out[e.pos + i] = u8(x >> u64(8 * (len - 1 - i)) & 0xff)
+
+    e.out[e.pos] |= prefix
+    e.pos += len
+    true
+end encode_varint

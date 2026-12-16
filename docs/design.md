@@ -472,7 +472,7 @@ quic/
   sh/sysl/quic/
     quic.sysl                    public facade: Config, Transport, Endpoint, Connection, Event, errors
     varint.sysl                  RFC 9000 §16 encode/decode over a Cursor
-    cursor.sysl                  Reader over []const u8 / Writer over []u8: bounds-checked, no allocation
+    cursor.sysl                  Reader over []const u8 / Encoder over []u8: bounds-checked, no allocation
     ranges.sysl                  RangeSet: sorted disjoint [lo, hi] of u62, bounded
     cid.sysl                     ConnectionId (≤20 bytes inline), issuance, retirement, reset tokens
     packet.sysl                  long/short headers, coalescing, packet-number encode/decode (§17, A.2/A.3)
@@ -510,7 +510,8 @@ Only `crypto`, `tls` and `token` import `sh.sysl.openssl`. Nothing outside `bin/
 - **`Frame`** is a payload enum whose STREAM, CRYPTO, DATAGRAM and reason fields are `[]const u8` views
   into the datagram. A frame lives only within `Endpoint.receive`, and data that must outlast it is
   copied into a stream's buffer. Item Q2 probes a view inside an enum payload before relying on it.
-- **`Writer`** is a `[]u8` with a position and a limit. Packet assembly reserves the header,
+- **`Encoder`** is a `[]u8` with a position and a limit. (Not `Writer`, which is the prelude's
+  formatting sink and would be hidden from every `impl Display` in the module.) Packet assembly reserves the header,
   `max(pn_len, 4)` packet-number bytes and the 16-byte tag, and fills frames up to the limit. The
   length field is written as a two-byte varint and back-patched. AEAD then works in place, and header
   protection is applied last.

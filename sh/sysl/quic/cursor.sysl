@@ -1,0 +1,145 @@
+module sh.sysl.quic
+
+// Bounds-checked reading and writing of the wire format, with no allocation.
+//
+// **Nothing here traps on hostile input.** Every read past the end answers `None` and every write
+// past the limit answers `false`, and in both cases the position is where it was: a read or a write
+// is all of it or none of it. A decoder therefore never has to undo a half-read field before it
+// reports the frame as malformed.
+//
+// Integers on the wire are big-endian (RFC 9000 §1.3).
+
+// A `[]const u8` with a position.
+struct Reader
+    data: []const u8
+    pos: usize
+
+    // The bytes not yet read.
+    remaining(self) -> usize = self.data.len - self.pos
+
+    is_empty(self) -> bool = self.pos >= self.data.len
+
+    // The bytes not yet read, as a view; the position does not move.
+    rest(self) -> []const u8 = self.data[self.pos..]
+
+    u8(*self) -> Option[u8]
+        if self.pos >= self.data.len then return None
+
+        val b = self.data[self.pos]
+
+        self.pos += 1
+        Some(b)
+    end u8
+
+    u16(*self) -> Option[u16] =
+        self.bytes(2) match
+            Some(b) -> Some(u16(b[0]) << 8 | u16(b[1]))
+            None -> None
+
+    u32(*self) -> Option[u32] =
+        self.bytes(4) match
+            Some(b) -> Some(u32(b[0]) << 24 | u32(b[1]) << 16 | u32(b[2]) << 8 | u32(b[3]))
+            None -> None
+
+    // A variable-length integer (RFC 9000 §16).
+    varint(*self) -> Option[u62] = decode_varint(self)
+
+    // The next `n` bytes, as a view into the input.
+    bytes(*self, n: usize) -> Option[[]const u8]
+        if n > self.remaining() then return None
+
+        val b = self.data[self.pos..<self.pos + n]
+
+        self.pos += n
+        Some(b)
+    end bytes
+
+    // Steps over `n` bytes; `false`, and no step, when fewer remain.
+    skip(*self, n: usize) -> bool
+        if n > self.remaining() then return false
+
+        self.pos += n
+        true
+    end skip
+end Reader
+
+reader(data: []const u8) -> Reader = Reader(data, 0)
+
+// A `[]u8` with a position and a limit. The limit is at most the slice's length; packet assembly
+// lowers it to keep room for the AEAD tag.
+//
+// It is not called `Writer`, which is the prelude's formatting sink: the name would hide that one from
+// every `impl Display` in this module.
+struct Encoder
+    out: []u8
+    pos: usize
+    limit: usize
+
+    // Room left before the limit.
+    remaining(self) -> usize = self.limit - self.pos
+
+    // What has been written, from the start of the slice.
+    written(self) -> []u8 = self.out[..<self.pos]
+
+    // Moves the limit; one past the slice is clamped to it, and one below the position to the
+    // position.
+    set_limit(*self, limit: usize)
+        self.limit = if limit > self.out.len then self.out.len elif limit < self.pos then self.pos else limit
+
+    put_u8(*self, v: u8) -> bool
+        if self.pos >= self.limit then return false
+
+        self.out[self.pos] = v
+        self.pos += 1
+        true
+    end put_u8
+
+    put_u16(*self, v: u16) -> bool
+        if self.remaining() < 2 then return false
+
+        self.out[self.pos] = u8(v >> 8)
+        self.out[self.pos + 1] = u8(v & 0xff)
+        self.pos += 2
+        true
+    end put_u16
+
+    put_u32(*self, v: u32) -> bool
+        if self.remaining() < 4 then return false
+
+        for i in 0..<4
+            self.out[self.pos + i] = u8(v >> u32(24 - 8 * i) & 0xff)
+
+        self.pos += 4
+        true
+    end put_u32
+
+    put_bytes(*self, b: []const u8) -> bool
+        if self.remaining() < b.len then return false
+
+        for i in 0..<b.len
+            self.out[self.pos + i] = b[i]
+
+        self.pos += b.len
+        true
+    end put_bytes
+
+    // A variable-length integer at its shortest length (RFC 9000 §16).
+    put_varint(*self, v: u62) -> bool = encode_varint(self, v, varint_len(v))
+
+    // A variable-length integer at a chosen length of 1, 2, 4 or 8 bytes, which must hold it: how a
+    // length field is reserved and later back-patched with `patch_varint`.
+    put_varint_sized(*self, v: u62, len: usize) -> bool = encode_varint(self, v, len)
+
+    // Rewrites `len` bytes already written at `at` with `v` at that length; the position does not
+    // move. `false`, and nothing written, when the bytes are not all behind the position or `v` does
+    // not fit.
+    patch_varint(*self, at: usize, v: u62, len: usize) -> bool
+        if at > self.pos || self.pos - at < len then return false
+
+        var e = Encoder(self.out, at, at + len)
+
+        e.put_varint_sized(v, len)
+    end patch_varint
+end Encoder
+
+encoder(out: []u8) -> Encoder = Encoder(out, 0, out.len)

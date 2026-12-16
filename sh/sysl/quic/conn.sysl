@@ -81,7 +81,13 @@ end retrying
 client_config(tls: &sync Client, t: Transport) -> Result[&sync Config, QuicError]
     check_transport(t)?
 
-    val made: &sync Config = Config(t, Tls.ClientTls(tls), DEFAULT_CID_LEN, RetryPolicy.Never, [0; 32])
+    // A client keys the reset tokens of the IDs it issues with a key of its own, random: no state
+    // of its outlives a restart, and a key anyone could guess would let anyone end its connections.
+    var key: [32]u8 = [0; 32]
+
+    if !fill_random(key[..]) then return Err(QuicError("no random static key"))
+
+    val made: &sync Config = Config(t, Tls.ClientTls(tls), DEFAULT_CID_LEN, RetryPolicy.Never, key)
 
     Ok(made)
 end client_config
@@ -312,6 +318,17 @@ struct Connection
 
     // DATAGRAM payloads waiting to go, oldest first.
     private[quic] datagrams: Buf[Buf[u8]]
+
+    // The connection IDs of both ends beyond the handshake's (`cid.sysl`).
+    private[quic] cids: Cids
+
+    // NEW_TOKEN (RFC 9000 §8.1.3). A server: the token the endpoint sealed for this client, whether
+    // its frame is waiting to go (again, once lost), and whether the endpoint has given one. A
+    // client: the newest token received, until the endpoint takes it for a later connection.
+    private[quic] new_token: Buf[u8]
+    private[quic] new_token_pending: bool
+    private[quic] token_offered: bool
+    private[quic] received_token: Buf[u8]
 
     side(self) -> Side = self.role
 
@@ -655,6 +672,7 @@ struct Connection
             self.heard_from_peer = true
 
         self.unrecorded = false
+        self.cids.arrived_on = connection_id(h.dcid).unwrap_or(empty_cid())
 
         val eliciting = self.process_frames(h.kind, id, packet[opened.start..<opened.end])?
 
@@ -681,7 +699,7 @@ struct Connection
     private addressed_here(self, h: Header) -> bool
         // The IDs are sliced directly: `ConnectionId.view` takes `*self`, which a field read
         // through `self` is not.
-        if h.dcid == self.local_cid.bytes[..<usize(self.local_cid.len)] then return true
+        if h.dcid == self.local_cid.bytes[..<usize(self.local_cid.len)] || self.issued_here(h.dcid) then return true
 
         self.role == Side.Server && h.kind == Initial && h.dcid == self.original_dcid.bytes[..<usize(self.original_dcid.len)]
     end addressed_here
@@ -726,11 +744,17 @@ struct Connection
                 MaxStreams(bidi, max) -> self.on_max_streams(bidi, max)
                 StreamDataBlocked(sid, _) -> self.on_stream_data_blocked(sid)?
                 Datagram(data) -> self.on_datagram(data)?
-                // A client sends no NEW_TOKEN (RFC 9000 §19.7).
-                NewToken(_) -> if self.role == Side.Server then return Err(ProtocolViolation)
+                // A client sends no NEW_TOKEN (RFC 9000 §19.7); a client keeps the newest.
+                NewToken(token) ->
+                    if self.role == Side.Server then return Err(ProtocolViolation)
+
+                    self.received_token.clear()
+                    self.received_token.extend(token)
+                NewConnectionId(seq, rpt, cid, token) -> self.on_new_cid(seq, rpt, cid, token)?
+                RetireConnectionId(seq) -> self.on_retire_cid(seq)?
                 // PADDING, PING, DATA_BLOCKED and STREAMS_BLOCKED ask nothing more: this end renews
-                // credit as the application reads. Connection IDs and paths are not acted on by
-                // this version; they are still decoded, so a malformed one closes the connection.
+                // credit as the application reads. Paths are not acted on by this version; their
+                // frames are still decoded, so a malformed one closes the connection.
                 _ -> ()
 
             if self.phase != Phase.Open then return Ok(eliciting)
@@ -750,6 +774,8 @@ struct Connection
         if self.role == Side.Server
             self.handshake_done_pending = true
             self.confirm()
+
+        self.issue_cids()
     end on_handshake_complete
 
     // The handshake is confirmed: the Handshake keys go (RFC 9001 §4.9.2).
@@ -850,15 +876,12 @@ struct Connection
     end on_retry
 
     // Whether `datagram`, none of whose packets opened, is a Stateless Reset from the peer: at
-    // least 21 bytes ending in the token the peer's transport parameters gave (RFC 9000 §10.3).
+    // least 21 bytes ending in the token of the ID this end sends to (RFC 9000 §10.3).
     private[quic] is_stateless_reset(self, datagram: []const u8) -> bool
         if datagram.len < MIN_RESET_LEN then return false
 
-        val token = self.peer_params match
-            Some(p) ->
-                p.stateless_reset_token match
-                    Some(t) -> t
-                    None -> return false
+        val token = self.remote_token() match
+            Some(t) -> t
             None -> return false
 
         val tail = datagram[datagram.len - RESET_TOKEN_LEN..]
@@ -947,7 +970,7 @@ struct Connection
 
     // Whether space `i` has new ack-eliciting data waiting.
     private has_data(self, i: usize) -> bool =
-        self.spaces[i].crypto_send.has_unsent() || (i == 2 && (self.handshake_done_pending || self.has_stream_frames() || self.datagrams.len() > 0))
+        self.spaces[i].crypto_send.has_unsent() || (i == 2 && (self.handshake_done_pending || self.new_token_pending || self.has_cid_frames() || self.has_stream_frames() || self.datagrams.len() > 0))
 
     // Writes, seals and records one packet of space `i`. `pad` says the datagram must reach 1200
     // bytes, and becomes so when this packet makes it so; `later` that another space wants to send
@@ -994,6 +1017,13 @@ struct Connection
                     frames.push(Sent.HandshakeDone)
                     self.handshake_done_pending = false
                     eliciting = true
+
+                if i == 2 && self.new_token_pending && Frame.NewToken(self.new_token.view()).put(e)
+                    frames.push(Sent.NewToken)
+                    self.new_token_pending = false
+                    eliciting = true
+
+                if i == 2 && self.put_cid_frames(e, &frames) then eliciting = true
 
                 loop
                     self.spaces[i].crypto_send.put_frame(e) match
@@ -1088,6 +1118,12 @@ private fresh(side: Side, config: &sync Config, tls: &QuicTls, local: Connection
         spaces[0].write_keys = Some(keys.server)
         spaces[0].read_keys = Some(keys.client)
 
+    val key = config.static_key
+
+    val local_token = reset_token_for(key[..], local.bytes[..<usize(local.len)]) match
+        Ok(t) -> t
+        Err(e) -> return Err(QuicError(e.message))
+
     val made: &Connection = Connection(
         role = side,
         config = config,
@@ -1135,7 +1171,12 @@ private fresh(side: Side, config: &sync Config, tls: &QuicTls, local: Connection
         token = buf(),
         retry_scid = None,
         opened_any = false,
-        datagrams = buf())
+        datagrams = buf(),
+        cids = cids(local, local_token),
+        new_token = buf(),
+        new_token_pending = false,
+        token_offered = false,
+        received_token = buf())
 
     Ok(made)
 end fresh

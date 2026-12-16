@@ -1,0 +1,290 @@
+module sh.sysl.quic
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Issuing and retiring connection IDs (RFC 9000 §5.1, §19.15, §19.16), on one connection with the
+// frames handed to it directly, and on a connected pair. The oracles are the RFC's rules: which
+// frames are errors and of what type, which IDs a Retire Prior To retires, and the limits.
+
+private val DELAY: u64 = 10_000
+private val SETTLE: u64 = 2_000_000
+
+private token_of(n: u8) -> ResetToken = ResetToken([n; 16])
+
+// A client connection that has heard the peer's transport parameters, with `limit` as both ends'
+// `active_connection_id_limit`, its handshake ID still the only one it issued.
+private heard(limit: u62) -> &Connection
+    var t = transport()
+
+    t.active_connection_id_limit = u64(limit)
+
+    val c = new_client(client_config(client_tls("hq-interop"), t).unwrap())
+    var p = default_params()
+
+    p.active_connection_id_limit = limit
+    c.peer_params = Some(p)
+    c
+end heard
+
+// -- NEW_CONNECTION_ID received ---------------------------------------------------------------------
+
+@test
+a_repeated_new_connection_id_frame_changes_nothing()
+    val c = heard(2)
+
+    assert(c.on_new_cid(1, 0, cid_of(0x11, 8), token_of(1)).is_ok(), "the first")
+    assert(c.on_new_cid(1, 0, cid_of(0x11, 8), token_of(1)).is_ok(), "the same again")
+    assert_eq(c.cids.peer.len(), 1)
+    assert_eq(c.cids.retiring.len(), 0)
+end a_repeated_new_connection_id_frame_changes_nothing
+
+@test
+an_id_given_again_with_another_sequence_number_or_token_is_a_protocol_violation()
+    val a = heard(4)
+
+    a.on_new_cid(1, 0, cid_of(0x11, 8), token_of(1)).unwrap()
+    assert(a.on_new_cid(1, 0, cid_of(0x12, 8), token_of(1)) == Err(ProtocolViolation), "a sequence number for another ID")
+    assert(a.on_new_cid(1, 0, cid_of(0x11, 8), token_of(2)) == Err(ProtocolViolation), "an ID with another token")
+    assert(a.on_new_cid(2, 0, cid_of(0x11, 8), token_of(1)) == Err(ProtocolViolation), "an ID with another sequence number")
+    assert(a.on_new_cid(0, 0, cid_of(0x13, 8), token_of(1)) == Err(ProtocolViolation), "sequence number 0 for another ID than the handshake's")
+    assert(a.on_new_cid(3, 0, a.peer_initial_scid, token_of(1)) == Err(ProtocolViolation), "the handshake's ID under another number")
+end an_id_given_again_with_another_sequence_number_or_token_is_a_protocol_violation
+
+@test
+the_handshake_id_given_again_as_sequence_number_zero_is_taken()
+    val c = heard(2)
+
+    c.peer_initial_scid = cid_of(0x5e, 8)
+    assert(c.on_new_cid(0, 0, cid_of(0x5e, 8), token_of(1)).is_ok(), "sequence number 0 is the handshake's ID")
+    assert_eq(c.cids.peer.len(), 0)
+end the_handshake_id_given_again_as_sequence_number_zero_is_taken
+
+@test
+more_active_ids_than_this_end_takes_is_a_connection_id_limit_error()
+    val c = heard(2)
+
+    // The handshake's and one more are two, this end's limit.
+    assert(c.on_new_cid(1, 0, cid_of(0x11, 8), token_of(1)).is_ok(), "two active")
+    assert(c.on_new_cid(2, 0, cid_of(0x12, 8), token_of(2)) == Err(ConnectionIdLimitError), "three active")
+end more_active_ids_than_this_end_takes_is_a_connection_id_limit_error
+
+@test
+retiring_one_as_the_next_arrives_keeps_within_the_limit()
+    val c = heard(2)
+
+    c.on_new_cid(1, 0, cid_of(0x11, 8), token_of(1)).unwrap()
+    assert(c.on_new_cid(2, 1, cid_of(0x12, 8), token_of(2)).is_ok(), "the handshake's ID retired makes room")
+    assert_eq(c.cids.peer.len(), 2)
+end retiring_one_as_the_next_arrives_keeps_within_the_limit
+
+@test
+retire_prior_to_retires_every_id_below_it_and_moves_off_the_one_in_use()
+    val c = heard(4)
+    val first = c.remote_cid
+
+    c.on_new_cid(1, 0, cid_of(0x11, 8), token_of(1)).unwrap()
+    c.on_new_cid(2, 0, cid_of(0x12, 8), token_of(2)).unwrap()
+    assert(c.remote_cid == first, "the handshake's ID stays in use while not retired")
+
+    c.on_new_cid(3, 2, cid_of(0x13, 8), token_of(3)).unwrap()
+    assert(c.cids.retiring.view() == [u62(0), 1][..], s"retiring ${c.cids.retiring}")
+    assert(c.remote_cid == cid_of(0x12, 8) && c.cids.remote_seq == 2, "the lowest left is used")
+    assert_eq(c.cids.peer.len(), 2)
+    assert_eq(c.cids.retire_prior_to, 2)
+end retire_prior_to_retires_every_id_below_it_and_moves_off_the_one_in_use
+
+@test
+an_id_below_an_earlier_retire_prior_to_is_retired_at_once()
+    val c = heard(4)
+
+    c.on_new_cid(3, 3, cid_of(0x13, 8), token_of(3)).unwrap()
+    c.cids.retiring.clear()
+    assert(c.on_new_cid(1, 0, cid_of(0x11, 8), token_of(1)).is_ok(), "a late, already retired ID")
+    assert(c.cids.retiring.view() == [u62(1)][..], s"retiring ${c.cids.retiring}")
+    assert_eq(c.cids.peer.len(), 1)
+    assert(c.remote_cid == cid_of(0x13, 8), "the ID in use is unchanged")
+end an_id_below_an_earlier_retire_prior_to_is_retired_at_once
+
+@test
+a_lower_retire_prior_to_retires_nothing_more()
+    val c = heard(4)
+
+    c.on_new_cid(2, 2, cid_of(0x12, 8), token_of(2)).unwrap()
+    c.on_new_cid(3, 1, cid_of(0x13, 8), token_of(3)).unwrap()
+    assert_eq(c.cids.retire_prior_to, 2)
+    assert_eq(c.cids.peer.len(), 2)
+    assert(c.cids.retiring.view() == [u62(0)][..], s"retiring ${c.cids.retiring}")
+end a_lower_retire_prior_to_retires_nothing_more
+
+@test
+retirements_owed_past_four_per_active_id_are_a_connection_id_limit_error()
+    val c = heard(2)
+    var failed: Option[u62] = None
+
+    // Each frame retires the one before: one more RETIRE_CONNECTION_ID owed each time, none acked.
+    for k in 1..<20
+        val seq = u62(k)
+
+        if c.on_new_cid(seq, seq, cid_of(u8(k), 8), token_of(u8(k))).is_err()
+            failed = Some(seq)
+            break
+    end for
+
+    // The limit is 2, so 8 may be owed; the frame that would owe the ninth is refused.
+    assert_eq(failed, Some(u62(9)))
+    assert_eq(c.cids.retire_owed, 8)
+end retirements_owed_past_four_per_active_id_are_a_connection_id_limit_error
+
+@test
+an_end_sending_to_the_empty_id_takes_no_new_connection_id()
+    val c = heard(2)
+
+    c.remote_cid = empty_cid()
+    assert(c.on_new_cid(1, 0, cid_of(0x11, 8), token_of(1)) == Err(ProtocolViolation), "the peer chose the empty ID")
+end an_end_sending_to_the_empty_id_takes_no_new_connection_id
+
+// -- issuing, and RETIRE_CONNECTION_ID received -------------------------------------------------------
+
+@test
+an_end_issues_up_to_the_peers_limit_with_tokens_from_its_static_key()
+    val c = heard(3)
+
+    c.issue_cids()
+    assert_eq(c.cids.issued.len(), 3)
+    assert_eq(c.cids.to_route.len(), 2)
+
+    val key = c.config.static_key
+
+    for k in 1..<3
+        val i = c.cids.issued[k]
+
+        assert(i.seq == u62(k) && i.unsent && i.id.len == 8, s"issued ${i.seq}")
+        assert(i.token == reset_token_for(key[..], i.id.bytes[..<8]).unwrap(), "its token is the static key's for the ID")
+        assert(c.cids.to_route[k - 1] == i.id, "the endpoint is to route it")
+    end for
+
+    c.issue_cids()
+    assert_eq(c.cids.issued.len(), 3)
+end an_end_issues_up_to_the_peers_limit_with_tokens_from_its_static_key
+
+@test
+no_more_than_eight_are_issued_whatever_the_peer_takes()
+    val c = heard(100)
+
+    c.issue_cids()
+    assert_eq(c.cids.issued.len(), 8)
+end no_more_than_eight_are_issued_whatever_the_peer_takes
+
+@test
+an_end_addressed_by_the_empty_id_issues_none()
+    val c = heard(4)
+
+    c.local_cid = empty_cid()
+    c.issue_cids()
+    assert_eq(c.cids.issued.len(), 1)
+    assert(c.on_retire_cid(0) == Err(ProtocolViolation), "nor may the peer retire anything")
+end an_end_addressed_by_the_empty_id_issues_none
+
+@test
+a_retired_id_is_unrouted_and_replaced()
+    val c = heard(2)
+
+    c.issue_cids()
+
+    val one = c.cids.issued[1].id
+
+    c.cids.arrived_on = one
+    assert(c.on_retire_cid(0).is_ok(), "the handshake's ID retired")
+    assert(c.cids.to_unroute.view() == [client_scid()][..], "it is to be unrouted")
+    assert(c.local_cid == one, "long headers carry an ID still issued")
+    assert(c.cids.issued.len() == 2 && c.cids.issued[1].seq == 2, "another is issued in its place")
+    assert(c.on_retire_cid(0).is_ok(), "retiring it again is nothing")
+    assert_eq(c.cids.issued.len(), 2)
+end a_retired_id_is_unrouted_and_replaced
+
+@test
+retiring_an_id_never_issued_or_the_one_the_packet_came_to_is_a_protocol_violation()
+    val c = heard(2)
+
+    c.issue_cids()
+    c.cids.arrived_on = c.cids.issued[1].id
+    assert(c.on_retire_cid(2) == Err(ProtocolViolation), "sequence number 2 was never issued")
+    assert(c.on_retire_cid(1) == Err(ProtocolViolation), "the packet's own Destination ID")
+end retiring_an_id_never_issued_or_the_one_the_packet_came_to_is_a_protocol_violation
+
+@test
+the_frames_written_decode_to_what_was_issued_and_retired_and_a_lost_one_goes_again()
+    val c = heard(2)
+
+    c.issue_cids()
+    c.cids.retiring.push(4)
+
+    var out = [u8(0); 200]
+    var e = encoder(out[..])
+    var sent: Buf[Sent] = buf()
+
+    assert(c.put_cid_frames(&e, &sent), "frames were written")
+    assert(!c.has_cid_frames(), "nothing more waits")
+    assert(sent.view() == [Sent.NewCid(1), Sent.RetireCid(4)][..], s"sent ${sent}")
+
+    var r = reader(e.written())
+    val i = c.cids.issued[1]
+
+    assert(decode_frame(&r).unwrap() == Frame.NewConnectionId(1, 0, i.id, i.token), "NEW_CONNECTION_ID")
+    assert(decode_frame(&r).unwrap() == Frame.RetireConnectionId(4), "RETIRE_CONNECTION_ID")
+
+    c.on_new_cid_lost(1)
+    assert(c.has_cid_frames(), "a lost NEW_CONNECTION_ID goes again")
+
+    c.on_new_cid_lost(7)
+    assert_eq(c.cids.issued.len(), 2)
+end the_frames_written_decode_to_what_was_issued_and_retired_and_a_lost_one_goes_again
+
+// -- a connected pair --------------------------------------------------------------------------------
+
+@test
+after_the_handshake_each_end_holds_an_id_the_other_issued()
+    var s = sim(new_client(client_cfg("hq-interop")), server_cfg(None), DELAY)
+
+    s.run(SETTLE)
+
+    val c = s.client
+    val v = s.srv()
+
+    assert(c.cids.peer.len() == 1 && v.cids.peer.len() == 1, "one each, the default limit of 2")
+    assert(c.cids.peer[0].id == v.cids.issued[1].id && c.cids.peer[0].token == v.cids.issued[1].token, "the client holds the server's")
+    assert(v.cids.peer[0].id == c.cids.issued[1].id, "the server holds the client's")
+    assert(!c.has_cid_frames() && !v.has_cid_frames(), "both frames went")
+end after_the_handshake_each_end_holds_an_id_the_other_issued
+
+@test
+a_new_connection_id_frame_from_an_end_addressed_by_the_empty_id_closes_the_connection()
+    var s = sim(new_client(client_cfg("hq-interop")), server_cfg(None), DELAY)
+
+    s.run(SETTLE)
+    s.srv().remote_cid = empty_cid()
+
+    // NEW_CONNECTION_ID: sequence number 1, Retire Prior To 0, an 8-byte ID and a 16-byte token.
+    val payload = [u8(0x18), 1, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    inject(&s, true, payload[..])
+    assert_eq(closed(s.srv()).code, 0x0a)
+end a_new_connection_id_frame_from_an_end_addressed_by_the_empty_id_closes_the_connection
+
+@test
+a_stateless_reset_is_recognised_by_the_token_of_the_id_in_use_only()
+    val c = heard(4)
+
+    c.on_new_cid(1, 0, cid_of(0x11, 8), token_of(1)).unwrap()
+
+    var d = [u8(0x41); 40]
+
+    for i in 24..<40
+        d[i] = 1
+
+    assert(!c.is_stateless_reset(d[..]), "the token of an ID not yet used")
+
+    c.on_new_cid(2, 1, cid_of(0x12, 8), token_of(2)).unwrap()
+    assert(c.cids.remote_seq == 1 && c.is_stateless_reset(d[..]), "the token of the ID in use")
+end a_stateless_reset_is_recognised_by_the_token_of_the_id_in_use_only

@@ -55,6 +55,11 @@ enum Sent derives Eq, Display
     StreamsBlocked(bidi: bool, at: u62)
     // A DATAGRAM frame (RFC 9221): never sent again, but its loss is reported.
     Datagram
+    // NEW_CONNECTION_ID and RETIRE_CONNECTION_ID frames, by the ID's sequence number.
+    NewCid(seq: u62)
+    RetireCid(seq: u62)
+    // A NEW_TOKEN frame.
+    NewToken
 end Sent
 
 // One packet this end sent and the peer has not yet acknowledged.

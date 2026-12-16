@@ -12,7 +12,7 @@ module sh.sysl.quic
 // One `transmit` loop drives every connection, round-robin over those with something to send.
 
 import sysl.buf.{Buf, buf}
-import sysl.container.{Map, map}
+import sysl.container.{Heap, Map, map}
 
 // The longest address a caller's `to` must have room for: a `sockaddr_in6`.
 val MAX_ADDR: usize = 28
@@ -44,20 +44,46 @@ struct Transmit derives Eq, Display
     // Set when several datagrams of this size were written back to back (GSO); 0 otherwise.
     segment: usize
 
+// NEW_TOKEN tokens a client endpoint keeps, at most; the oldest goes first.
+val HELD_TOKENS: usize = 16
+
 // A connection the endpoint holds, the peer's address, and the IDs routed to it.
 private[quic] struct Slot
     conn: &Connection
     peer: Buf[u8]
     cids: Buf[ConnectionId]
+    // A client's: the server name it was opened to, which with `peer` keys its NEW_TOKEN token.
+    name: string
+    // Whether the application was handed the connection, by `connect` or `accept`. One it was
+    // handed and no longer holds is closed by the endpoint.
+    handed: bool
 
 // A stateless packet waiting to go: Version Negotiation, Retry or Stateless Reset.
 private[quic] struct Stateless
     to: Buf[u8]
     bytes: Buf[u8]
 
+// A connection's deadline in the endpoint's heap. It is stale, and skipped, once the slot has been
+// freed (its generation moved on) or the connection's deadline is no longer `at`.
+private[quic] struct Timer derives Eq, Ord
+    at: u64
+    slot: u32
+    generation: u32
+
+// A NEW_TOKEN token a server gave, for the next connection to it (RFC 9000 §8.1.3).
+private[quic] struct HeldToken
+    name: string
+    peer: Buf[u8]
+    token: Buf[u8]
+
 struct Endpoint
     private[quic] config: &sync Config
     private[quic] slots: Buf[Option[Slot]]
+    // By slot: how many times it has been freed, and the deadline the heap holds for it.
+    private[quic] generations: Buf[u32]
+    private[quic] armed: Buf[Option[u64]]
+    private[quic] timers: Heap[Timer]
+    private[quic] held_tokens: Buf[HeldToken]
     private[quic] routes: Map[ConnectionId, u32]
     // Server connections not yet handed to `accept`, oldest first.
     private[quic] incoming: Buf[u32]
@@ -136,38 +162,60 @@ struct Endpoint
 
             if slot.peer.len() > to.len then continue
 
-            slot.conn.transmit(now, out) match
-                Some(len) ->
-                    self.cursor = (i + 1) % n
+            val sent = slot.conn.transmit(now, out)
 
-                    for j in 0..<slot.peer.len()
-                        to[j] = slot.peer[j]
+            // What the application did since, and what was sent, moves the deadline.
+            self.rearm(i)
 
-                    return Some(Transmit(len, slot.peer.len(), Ecn.NotEct, 0))
-                None -> ()
+            if sent is Some(len)
+                self.cursor = (i + 1) % n
+
+                for j in 0..<slot.peer.len()
+                    to[j] = slot.peer[j]
+
+                return Some(Transmit(len, slot.peer.len(), Ecn.NotEct, 0))
         end for
 
         self.reap()
         None
     end transmit
 
-    // When `timeout` must next be called; `None` when nothing is pending.
+    // When `timeout` must next be called; `None` when nothing is pending. The top of the deadline
+    // heap, once the stale entries above it are dropped.
     deadline(self) -> Option[u64]
-        var soonest: Option[u64] = None
+        loop
+            val top = self.timers.peek() match
+                Some(t) -> t
+                None -> return None
 
-        for s in self.slots.view()
-            if s is Some(slot)
-                if slot.conn.deadline() is Some(t) then soonest = Some(sooner(soonest, t))
+            if self.live(top) then return Some(top.at)
 
-        soonest
+            self.timers.pop()
+        end loop
     end deadline
 
-    // Acts on every connection whose deadline has passed.
+    // Acts on every connection whose deadline has passed, each once.
     timeout(*self, now: u64)
-        for s in self.slots.view()
-            if s is Some(slot)
-                if slot.conn.deadline() is Some(t)
-                    if t <= now then slot.conn.timeout(now)
+        var due: Buf[u32] = buf()
+
+        loop
+            val top = self.timers.peek() match
+                Some(t) -> t
+                None -> break
+
+            if top.at > now then break
+
+            self.timers.pop()
+
+            if self.live(top)
+                self.armed[usize(top.slot)] = None
+                due.push(top.slot)
+        end loop
+
+        for s in due.view()
+            if self.slots[usize(s)] is Some(slot) then slot.conn.timeout(now)
+
+            self.rearm(usize(s))
 
         self.reap()
     end timeout
@@ -184,16 +232,33 @@ struct Endpoint
 
         conn.clock = now
         conn.idle_since = now
-        self.hold(conn, to, scid)
+
+        // A NEW_TOKEN token from an earlier connection to this server goes in its Initials, once.
+        for k in 0..<self.held_tokens.len()
+            if self.held_tokens[k].name == server_name && self.held_tokens[k].peer.view() == to
+                conn.token.extend(self.held_tokens.remove(k).token.view())
+                break
+        end for
+
+        val slot = self.hold(conn, to, scid, server_name)
+
+        self.hand_over(slot)
         Ok(conn)
     end connect
 
     // A connection a client opened to this server, once its handshake has begun.
     accept(*self) -> Option[&Connection]
         while self.incoming.len() > 0
-            val i = usize(self.incoming.remove(0))
+            val i = self.incoming.remove(0)
 
-            if self.slots[i] is Some(slot) then return Some(slot.conn)
+            if self.slots[usize(i)].is_none() then continue
+
+            self.hand_over(i)
+
+            return self.slots[usize(i)] match
+                Some(s) -> Some(s.conn)
+                None -> None
+        end while
 
         None
     end accept
@@ -219,10 +284,68 @@ struct Endpoint
         self.scratch.clear()
         self.scratch.extend(datagram)
         held.conn.receive(now, self.scratch.view_mut())
+        self.sync(now, usize(slot))
+        self.rearm(usize(slot))
     end deliver
 
-    // Puts `conn` in a free slot, talking to `peer`, with `cid` routed to it; answers the slot.
-    private hold(*self, conn: &Connection, peer: []const u8, cid: ConnectionId) -> u32
+    // Brings the endpoint up to what the connection in slot `i` did. The IDs it issued are routed
+    // to it, and the ones its peer retired are not. A server's client is given a NEW_TOKEN token once
+    // its handshake completes (RFC 9000 §8.1.3), bound to its address. A client keeps the newest
+    // token a server gave for its next connection to that server.
+    private sync(*self, now: u64, i: usize)
+        val conn = self.slots[i] match
+            Some(s) -> s.conn
+            None -> return
+
+        while conn.cids.to_route.len() > 0
+            self.route(u32(i), conn.cids.to_route.remove(0))
+
+        while conn.cids.to_unroute.len() > 0
+            self.unroute(u32(i), conn.cids.to_unroute.remove(0))
+
+        if self.is_server()
+            if conn.handshake_complete && !conn.token_offered && conn.phase == Phase.Open
+                conn.token_offered = true
+
+                val key = self.token_key() match
+                    Some(k) -> k
+                    None -> return
+
+                val peer = self.slots[i] match
+                    Some(s) -> s.peer
+                    None -> return
+
+                if key.seal_new_token(peer.view(), now) is Ok(t)
+                    conn.new_token.extend(t.view())
+                    conn.new_token_pending = true
+            end if
+        elif conn.received_token.len() > 0
+            val held = self.slots[i] match
+                Some(s) -> HeldToken(s.name, s.peer, conn.received_token)
+                None -> return
+
+            conn.received_token = buf()
+            self.keep_token(held)
+        end if
+    end sync
+
+    // Keeps `held`, in place of any token held for the same server, and drops the oldest past
+    // `HELD_TOKENS`.
+    private[quic] keep_token(*self, held: HeldToken)
+        for k in 0..<self.held_tokens.len()
+            if self.held_tokens[k].name == held.name && self.held_tokens[k].peer.view() == held.peer.view()
+                self.held_tokens.remove(k)
+                break
+        end for
+
+        if self.held_tokens.len() == HELD_TOKENS then self.held_tokens.remove(0)
+
+        self.held_tokens.push(held)
+    end keep_token
+
+    // Puts `conn` in a free slot, talking to `peer`, with `cid` routed to it; answers the slot. A
+    // client's names the server it was opened to.
+    private hold(*self, conn: &Connection, peer: []const u8, cid: ConnectionId, name: string) -> u32
         var address: Buf[u8] = buf()
 
         address.extend(peer)
@@ -231,17 +354,32 @@ struct Endpoint
 
         cids.push(cid)
 
-        val slot = Slot(conn, address, cids)
+        val slot = Slot(conn, address, cids, name, false)
         var i: usize = 0
 
         while i < self.slots.len() && self.slots[i].is_some()
             i += 1
 
-        if i == self.slots.len() then self.slots.push(Some(slot)) else self.slots[i] = Some(slot)
+        if i == self.slots.len()
+            self.slots.push(Some(slot))
+            self.generations.push(0)
+            self.armed.push(None)
+        else
+            self.slots[i] = Some(slot)
 
         self.routes.put(cid, u32(i))
+        self.rearm(i)
         u32(i)
     end hold
+
+    // Marks the connection in `slot` as the application's.
+    private hand_over(*self, slot: u32)
+        if self.slots[usize(slot)] is Some(s)
+            var held = s
+
+            held.handed = true
+            self.slots[usize(slot)] = Some(held)
+    end hand_over
 
     // Also routes `cid` to the connection in `slot`.
     private route(*self, slot: u32, cid: ConnectionId)
@@ -253,9 +391,51 @@ struct Endpoint
             self.routes.put(cid, slot)
     end route
 
-    // Frees the slots of connections that are done, and their routes.
+    // No longer routes `cid` to the connection in `slot`.
+    private unroute(*self, slot: u32, cid: ConnectionId)
+        if self.slots[usize(slot)] is Some(s)
+            for k in 0..<s.cids.len()
+                if s.cids[k] == cid
+                    s.cids.remove(k)
+                    break
+            end for
+
+            if self.routes.get(cid) == Some(slot) then self.routes.remove(cid)
+    end unroute
+
+    // Whether the connection in slot `i` was handed to the application and nothing but the endpoint
+    // holds it now.
+    private orphaned(*self, i: usize) -> bool =
+        self.slots[i] match
+            Some(s) -> s.handed && s.conn.is_unique()
+            None -> false
+
+    // Puts the heap's deadline for slot `i` right: pushes the connection's when it has moved.
+    private rearm(*self, i: usize)
+        val at = self.slots[i] match
+            Some(s) -> s.conn.deadline()
+            None -> None
+
+        if at == self.armed[i] then return
+
+        self.armed[i] = at
+
+        if at is Some(t) then self.timers.push(Timer(t, u32(i), self.generations[i]))
+    end rearm
+
+    // Whether `t` is still a connection's deadline.
+    private live(self, t: Timer) -> bool =
+        usize(t.slot) < self.slots.len() && self.generations[usize(t.slot)] == t.generation && self.armed[usize(t.slot)] == Some(t.at)
+
+    // Closes the connections the application has dropped, with application code 0, and frees the
+    // slots of those that are done, with their routes.
     private reap(*self)
         for i in 0..<self.slots.len()
+            if self.orphaned(i)
+                if self.slots[i] is Some(s) then s.conn.close(0, "")
+
+                self.rearm(i)
+
             val slot = self.slots[i] match
                 Some(s) -> s
                 None -> continue
@@ -266,6 +446,8 @@ struct Endpoint
                 self.routes.remove(cid)
 
             self.slots[i] = None
+            self.generations[i] = self.generations[i] +% 1
+            self.armed[i] = None
         end for
     end reap
 
@@ -366,7 +548,7 @@ struct Endpoint
 
         if validated then made.validated = true
 
-        val slot = self.hold(made, from, scid)
+        val slot = self.hold(made, from, scid, "")
 
         // The client goes on sending to the ID it chose until it hears from the server.
         if retry_scid.is_none() then self.route(slot, dcid)
@@ -501,7 +683,7 @@ end Endpoint
 // An endpoint serving one socket with `config`: a client's when its TLS context is a client's, a
 // server's otherwise.
 endpoint(config: &sync Config) -> &Endpoint
-    val made: &Endpoint = Endpoint(config, buf(), map(), buf(), buf(), 0, None, 0, 0, 0, buf())
+    val made: &Endpoint = Endpoint(config, buf(), buf(), buf(), Heap(buf()), buf(), map(), buf(), buf(), 0, None, 0, 0, 0, buf())
 
     made
 end endpoint

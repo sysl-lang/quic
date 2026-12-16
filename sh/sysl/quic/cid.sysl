@@ -1,10 +1,13 @@
 module sh.sysl.quic
 
-// Connection IDs (RFC 9000 §5.1) and stateless reset tokens (§10.3).
+// Connection IDs (RFC 9000 §5.1) and stateless reset tokens (§10.3), and a connection's issuing and
+// retiring of them (§5.1.1, §5.1.2, NEW_CONNECTION_ID §19.15, RETIRE_CONNECTION_ID §19.16).
 //
 // A connection ID is 0 to 20 bytes in QUIC version 1, so it is held inline: copying one copies 21
 // bytes and allocates nothing, and it can key a `Map` directly. The bytes past its length are always
 // zero, which `connection_id` guarantees and every comparison relies on.
+
+import sysl.buf.{Buf, buf}
 
 // The longest connection ID version 1 allows (RFC 9000 §17.2).
 val MAX_CID_LEN: usize = 20
@@ -137,3 +140,247 @@ reset_token(b: []const u8) -> Option[ResetToken]
 
     Some(t)
 end reset_token
+
+// The most connection IDs a connection keeps issued at once, however many more the peer would take.
+val MAX_ISSUED_CIDS: u62 = 8
+
+// RETIRE_CONNECTION_ID frames a peer may make this end owe, waiting or unacknowledged, for each
+// connection ID it may hold: more means its NEW_CONNECTION_ID frames retire faster than it could
+// use them, which RFC 9000 §5.1.2 lets an end refuse with CONNECTION_ID_LIMIT_ERROR.
+val RETIRE_BACKLOG_FACTOR: u62 = 4
+
+// A connection ID this end issued that the peer has not retired.
+private[quic] struct IssuedCid
+    seq: u62
+    id: ConnectionId
+    token: ResetToken
+    // Its NEW_CONNECTION_ID frame is still to go: it never went, or it was lost. Sequence number 0,
+    // the handshake's, needs none.
+    unsent: bool
+
+// A connection ID the peer gave in a NEW_CONNECTION_ID frame that this end has not retired.
+private[quic] struct PeerCid
+    seq: u62
+    id: ConnectionId
+    token: ResetToken
+
+// A connection's connection IDs, its own and the peer's.
+private[quic] struct Cids
+    issued: Buf[IssuedCid]
+    next_seq: u62
+    // Issued, and retired by the peer, since the endpoint last routed: it routes and unroutes them.
+    to_route: Buf[ConnectionId]
+    to_unroute: Buf[ConnectionId]
+    // The peer's beyond the handshake's, which is sequence number 0 and `peer_initial_scid`.
+    peer: Buf[PeerCid]
+    // The sequence number of `remote_cid`, and the largest Retire Prior To the peer has sent.
+    remote_seq: u62
+    retire_prior_to: u62
+    // Whether the handshake's ID, sequence number 0, is retired.
+    first_retired: bool
+    // RETIRE_CONNECTION_ID frames waiting to go, by sequence number, and how many this end owes in
+    // all, waiting or unacknowledged.
+    retiring: Buf[u62]
+    retire_owed: u62
+    // The Destination Connection ID of the packet being processed.
+    arrived_on: ConnectionId
+
+// A connection's IDs when it receives on `local` alone, sequence number 0.
+private[quic] cids(local: ConnectionId, token: ResetToken) -> Cids
+    var issued: Buf[IssuedCid] = buf()
+
+    issued.push(IssuedCid(0, local, token, false))
+    Cids(issued, 1, buf(), buf(), buf(), 0, 0, false, buf(), 0, empty_cid())
+end cids
+
+impl Connection
+    // Issues connection IDs until as many are active as the peer's `active_connection_id_limit`
+    // takes, and no more than `MAX_ISSUED_CIDS` (RFC 9000 §5.1.1). Each goes in a NEW_CONNECTION_ID
+    // frame with the stateless-reset token the endpoint's static key gives it, so a reset made from
+    // the ID alone, after state is lost, matches. An end addressed by the empty ID issues none.
+    private[quic] issue_cids(*self)
+        if self.local_cid.is_empty() || self.phase != Phase.Open then return
+
+        val limit = self.peer_params match
+            Some(p) -> p.active_connection_id_limit
+            None -> return
+
+        val want = if limit < MAX_ISSUED_CIDS then limit else MAX_ISSUED_CIDS
+        val key = self.config.static_key
+
+        while u62(self.cids.issued.len()) < want
+            val id = random_cid(usize(self.local_cid.len)) match
+                Some(c) -> c
+                None -> return
+
+            val token = reset_token_for(key[..], id.bytes[..<usize(id.len)]) match
+                Ok(t) -> t
+                Err(_) -> return
+
+            self.cids.issued.push(IssuedCid(self.cids.next_seq, id, token, true))
+            self.cids.next_seq += 1
+            self.cids.to_route.push(id)
+        end while
+    end issue_cids
+
+    // Whether `dcid` is an ID this end issued and the peer has not retired.
+    private[quic] issued_here(self, dcid: []const u8) -> bool
+        for c in self.cids.issued.view()
+            if dcid == c.id.bytes[..<usize(c.id.len)] then return true
+
+        false
+    end issued_here
+
+    // A NEW_CONNECTION_ID frame (RFC 9000 §19.15). An ID given again must come with its sequence
+    // number and token; Retire Prior To retires every ID below it, the one in use included, which
+    // is replaced by the lowest left; and more active IDs than this end's
+    // `active_connection_id_limit` is CONNECTION_ID_LIMIT_ERROR. An ID whose sequence number an
+    // earlier Retire Prior To already passed is retired at once.
+    private[quic] on_new_cid(*self, seq: u62, rpt: u62, id: ConnectionId, token: ResetToken) -> Result[unit, TransportError]
+        // An end sending to the empty ID has no use for another (§5.1.1).
+        if self.remote_cid.is_empty() then return Err(ProtocolViolation)
+
+        if seq == 0 || id == self.peer_initial_scid
+            return if seq == 0 && id == self.peer_initial_scid then Ok(()) else Err(ProtocolViolation)
+
+        for p in self.cids.peer.view()
+            if p.seq == seq
+                return if p.id == id && p.token == token then Ok(()) else Err(ProtocolViolation)
+
+            if p.id == id then return Err(ProtocolViolation)
+        end for
+
+        if rpt > self.cids.retire_prior_to
+            if !self.cids.first_retired then self.retire_peer(0)?
+
+            var k: usize = 0
+
+            while k < self.cids.peer.len()
+                if self.cids.peer[k].seq < rpt
+                    val gone = self.cids.peer.remove(k)
+
+                    self.retire_peer(gone.seq)?
+                else
+                    k += 1
+            end while
+
+            self.cids.retire_prior_to = rpt
+        end if
+
+        if seq < self.cids.retire_prior_to then self.retire_peer(seq)? else self.cids.peer.push(PeerCid(seq, id, token))
+
+        if self.cids.remote_seq < self.cids.retire_prior_to
+            var next = self.cids.peer[0]
+
+            for p in self.cids.peer.view()
+                if p.seq < next.seq then next = p
+
+            self.remote_cid = next.id
+            self.cids.remote_seq = next.seq
+        end if
+
+        val active = u62(self.cids.peer.len()) + (if self.cids.first_retired then 0 else 1)
+
+        if active > u62(self.config.transport.active_connection_id_limit) then return Err(ConnectionIdLimitError)
+
+        Ok(())
+    end on_new_cid
+
+    // Owes the peer a RETIRE_CONNECTION_ID for its ID `seq`.
+    private[quic] retire_peer(*self, seq: u62) -> Result[unit, TransportError]
+        if self.cids.retire_owed >= u62(self.config.transport.active_connection_id_limit) * RETIRE_BACKLOG_FACTOR then return Err(ConnectionIdLimitError)
+
+        if seq == 0 then self.cids.first_retired = true
+
+        self.cids.retiring.push(seq)
+        self.cids.retire_owed += 1
+        Ok(())
+    end retire_peer
+
+    // A RETIRE_CONNECTION_ID frame (RFC 9000 §19.16): the ID goes, and another is issued in its
+    // place. A sequence number never issued, the ID the frame's own packet was sent to, or any
+    // retirement at all by a peer given only the empty ID is PROTOCOL_VIOLATION; an ID already
+    // retired is nothing more.
+    private[quic] on_retire_cid(*self, seq: u62) -> Result[unit, TransportError]
+        if self.local_cid.is_empty() || seq >= self.cids.next_seq then return Err(ProtocolViolation)
+
+        for k in 0..<self.cids.issued.len()
+            if self.cids.issued[k].seq != seq then continue
+
+            val gone = self.cids.issued[k].id
+
+            if gone == self.cids.arrived_on then return Err(ProtocolViolation)
+
+            self.cids.issued.remove(k)
+            self.cids.to_unroute.push(gone)
+
+            // Long headers still to be sent carry an ID the peer has not retired.
+            if gone == self.local_cid && self.cids.issued.len() > 0 then self.local_cid = self.cids.issued[0].id
+
+            self.issue_cids()
+            return Ok(())
+        end for
+
+        Ok(())
+    end on_retire_cid
+
+    // Whether NEW_CONNECTION_ID or RETIRE_CONNECTION_ID frames are waiting to go.
+    private[quic] has_cid_frames(self) -> bool
+        if self.cids.retiring.len() > 0 then return true
+
+        for c in self.cids.issued.view()
+            if c.unsent then return true
+
+        false
+    end has_cid_frames
+
+    // Writes the NEW_CONNECTION_ID and RETIRE_CONNECTION_ID frames waiting, as many as fit, and
+    // answers whether it wrote any.
+    private[quic] put_cid_frames(*self, e: *Encoder, frames: *Buf[Sent]) -> bool
+        var wrote = false
+
+        for k in 0..<self.cids.issued.len()
+            val c = self.cids.issued[k]
+
+            if !c.unsent then continue
+            if !Frame.NewConnectionId(c.seq, 0, c.id, c.token).put(e) then break
+
+            self.cids.issued[k].unsent = false
+            frames.push(Sent.NewCid(c.seq))
+            wrote = true
+        end for
+
+        while self.cids.retiring.len() > 0
+            val seq = self.cids.retiring[0]
+
+            if !Frame.RetireConnectionId(seq).put(e) then break
+
+            self.cids.retiring.remove(0)
+            frames.push(Sent.RetireCid(seq))
+            wrote = true
+        end while
+
+        wrote
+    end put_cid_frames
+
+    // A NEW_CONNECTION_ID frame for `seq` was lost: it goes again while the ID is still issued.
+    private[quic] on_new_cid_lost(*self, seq: u62)
+        for k in 0..<self.cids.issued.len()
+            if self.cids.issued[k].seq == seq then self.cids.issued[k].unsent = true
+    end on_new_cid_lost
+
+    // The stateless-reset token of the ID this end sends to: the transport parameters' for the
+    // handshake's, the NEW_CONNECTION_ID frame's for any later one. Only the token of an ID in use
+    // is checked, never one retired or not yet used (RFC 9000 §10.3.1).
+    private[quic] remote_token(self) -> Option[ResetToken]
+        if self.cids.remote_seq == 0
+            return self.peer_params match
+                Some(p) -> p.stateless_reset_token
+                None -> None
+
+        for p in self.cids.peer.view()
+            if p.seq == self.cids.remote_seq then return Some(p.token)
+
+        None
+    end remote_token
+end Connection

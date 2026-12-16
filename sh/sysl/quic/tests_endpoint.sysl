@@ -1122,3 +1122,218 @@ a_datagram_frame_larger_than_announced_is_a_protocol_violation()
     s.run(s.now + SETTLE)
     assert_eq(closed(s.srv()).code, 0x0a)
 end a_datagram_frame_larger_than_announced_is_a_protocol_violation
+
+// -- connection IDs issued and retired (RFC 9000 §5.1) -----------------------------------------------
+
+// Writes `text` on a new stream from `c` and runs; answers what `v` read of it.
+private echo_through(n: *Net, c: &Connection, v: &Connection, text: string) -> string
+    val id = c.open_bidi().unwrap()
+
+    c.write(id, text.bytes, true).unwrap()
+    n.run(n.now + SETTLE)
+
+    var out = [u8(0); 100]
+
+    v.read(id, out[..]) match
+        Ok(r) -> from_utf8_lossy(out[..<r.len])
+        Err(_) -> ""
+end echo_through
+
+@test
+every_id_a_connection_issues_is_routed_to_it_and_carries_its_traffic()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+    val v = n.server.accept().unwrap()
+    val issued = v.cids.issued[1]
+
+    assert(n.server.routes.get(issued.id) == Some(0), "the server's second ID is routed")
+    assert(n.client.routes.get(c.cids.issued[1].id) == Some(0), "and the client's")
+
+    // The client moves to the server's second ID.
+    c.remote_cid = issued.id
+    c.cids.remote_seq = issued.seq
+    assert(echo_through(&n, c, v, "on the second ID") == "on the second ID", "the data arrived")
+end every_id_a_connection_issues_is_routed_to_it_and_carries_its_traffic
+
+@test
+an_id_the_peer_retires_is_unrouted_and_its_replacement_routed()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+    val v = n.server.accept().unwrap()
+    val first = v.cids.issued[0].id
+    val second = v.cids.issued[1]
+
+    // The client moves to the server's second ID and retires the first.
+    c.remote_cid = second.id
+    c.cids.remote_seq = second.seq
+    c.retire_peer(0).unwrap()
+    assert(echo_through(&n, c, v, "retired") == "retired", "the data arrived")
+
+    assert(n.server.routes.get(first).is_none(), "the retired ID routes nowhere")
+    assert(v.cids.issued.len() == 2 && v.cids.issued[1].seq == 2, "a third was issued")
+    assert(n.server.routes.get(v.cids.issued[1].id) == Some(0), "and routed")
+    assert_eq(c.cids.retire_owed, 0)
+    assert(c.cids.peer.len() == 2, "the client holds the second and third")
+    assert(c.is_established() && v.is_established(), "the connection is untouched")
+end an_id_the_peer_retires_is_unrouted_and_its_replacement_routed
+
+@test
+a_server_that_lost_its_state_resets_a_client_sending_to_a_later_id()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+    val v = n.server.accept().unwrap()
+    val second = v.cids.issued[1]
+
+    c.remote_cid = second.id
+    c.cids.remote_seq = second.seq
+    n.server = endpoint(server_cfg(None))
+
+    val id = c.open_bidi().unwrap()
+
+    c.write(id, "after the restart".bytes, true).unwrap()
+    n.run(n.now + SETTLE)
+    assert(closed(c).kind == CloseKind.StatelessReset, "the reset carried the second ID's token")
+end a_server_that_lost_its_state_resets_a_client_sending_to_a_later_id
+
+// -- NEW_TOKEN (RFC 9000 §8.1.3) ---------------------------------------------------------------------
+
+@test
+a_server_gives_a_new_token_that_the_next_connection_presents_once()
+    var (n, c) = connected(client_cfg("hq-interop"), retrying(server_cfg(None), RetryPolicy.Always))
+    val v = n.server.accept().unwrap()
+
+    assert(v.token_offered && !v.new_token_pending, "the server sent a NEW_TOKEN")
+    assert_eq(n.client.held_tokens.len(), 1)
+
+    val held = n.client.held_tokens[0]
+
+    assert(held.name == "localhost" && held.peer.view() == SERVER_ADDR.bytes, "kept for this server")
+    assert(token_kind(held.token.view()) == Some(TokenKind.NewToken), "a NEW_TOKEN token")
+
+    val retries = count_sent(n.log.view(), Retry)
+    val d = n.client.connect(n.now, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    assert(d.token.view() == held.token.view(), "the next connection presents it")
+    assert_eq(n.client.held_tokens.len(), 0)
+
+    n.run(n.now + SETTLE)
+    assert(d.is_established(), "the second handshake completed")
+    assert_eq(count_sent(n.log.view(), Retry), retries)
+
+    // The second connection's own token is kept in its place.
+    assert(n.client.held_tokens.len() == 1 && n.client.held_tokens[0].token.view() != held.token.view(), "a fresh token")
+end a_server_gives_a_new_token_that_the_next_connection_presents_once
+
+@test
+a_token_is_presented_only_to_the_server_name_and_address_it_came_from()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+
+    assert_eq(n.client.held_tokens.len(), 1)
+    assert(n.client.connect(n.now, SERVER_ADDR.bytes, "elsewhere").unwrap().token.len() == 0, "another name")
+    assert(n.client.connect(n.now, "other:443".bytes, "localhost").unwrap().token.len() == 0, "another address")
+    assert_eq(n.client.held_tokens.len(), 1)
+end a_token_is_presented_only_to_the_server_name_and_address_it_came_from
+
+@test
+a_client_keeps_one_token_per_server_and_sixteen_in_all()
+    val ep = endpoint(client_cfg("hq-interop"))
+
+    for k in 0..<20
+        ep.keep_token(HeldToken(s"s$k", copy_of("a".bytes), copy_of([u8(k)][..])))
+
+    assert_eq(ep.held_tokens.len(), HELD_TOKENS)
+    assert(ep.held_tokens[0].name == "s4", "the oldest went first")
+
+    ep.keep_token(HeldToken("s4", copy_of("a".bytes), copy_of([u8(99)][..])))
+    assert_eq(ep.held_tokens.len(), HELD_TOKENS)
+    assert(ep.held_tokens[HELD_TOKENS - 1].token.view() == [u8(99)][..], "a newer token replaces the server's")
+    assert(ep.held_tokens[0].name == "s5", "and nothing else went")
+end a_client_keeps_one_token_per_server_and_sixteen_in_all
+
+// The number of datagrams in `log` from the server that begin with a packet of type `kind`.
+private count_sent(log: []const Wire, kind: PacketType) -> usize
+    var count: usize = 0
+
+    for w in log
+        if !w.to_server && kind_of(w.bytes.view()) == kind then count += 1
+
+    count
+end count_sent
+
+// -- a connection the application dropped -----------------------------------------------------------
+
+// Opens a client connection and lets go of it once its handshake completes.
+private connect_and_drop(n: *Net)
+    val c = n.client.connect(n.now, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    n.run(n.now + SETTLE)
+    assert(c.is_established(), "the handshake completed")
+end connect_and_drop
+
+@test
+a_connection_the_application_dropped_is_closed_with_code_zero()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+
+    connect_and_drop(&n)
+
+    val v = n.server.accept().unwrap()
+
+    n.run(n.now + SETTLE)
+
+    val why = closed(v)
+
+    assert(why.by_peer && why.application && why.code == 0, s"the server heard ${why}")
+    assert_eq(n.client.open_connections(), 0)
+    assert_eq(n.server.open_connections(), 0)
+end a_connection_the_application_dropped_is_closed_with_code_zero
+
+@test
+a_server_connection_never_accepted_is_not_closed()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+    val c = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    n.run(SETTLE)
+    n.run(n.now + SETTLE)
+    assert(c.is_established(), "no close came from the server")
+    assert_eq(n.server.open_connections(), 1)
+    assert(n.server.accept().is_some(), "it is still there to accept")
+end a_server_connection_never_accepted_is_not_closed
+
+@test
+an_accepted_connection_dropped_by_the_server_application_is_closed()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+
+    assert(n.server.accept().is_some(), "accepted, and let go of at once")
+    n.run(n.now + SETTLE)
+
+    val why = closed(c)
+
+    assert(why.by_peer && why.application && why.code == 0, s"the client heard ${why}")
+end an_accepted_connection_dropped_by_the_server_application_is_closed
+
+// -- the deadline heap -------------------------------------------------------------------------------
+
+@test
+the_endpoint_deadline_is_always_the_soonest_of_its_connections()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+    val a = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+    val b = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+    var steps = 0
+
+    while n.step(SETTLE)
+        assert(n.client.deadline() == soonest(a.deadline(), b.deadline()), s"at ${n.now}")
+        steps += 1
+
+    assert(steps > 10, "the handshakes took steps")
+
+    a.close(1, "")
+    n.run(n.now + SETTLE)
+    assert(a.is_done(), "the first is gone")
+    assert(n.client.deadline() == b.deadline(), "only the second's deadline is left")
+
+    b.close(1, "")
+    n.run(n.now + SETTLE)
+    assert(n.client.deadline().is_none(), "nothing is pending")
+end the_endpoint_deadline_is_always_the_soonest_of_its_connections
+
+private soonest(a: Option[u64], b: Option[u64]) -> Option[u64] =
+    a match
+        Some(t) -> Some(sooner(b, t))
+        None -> b

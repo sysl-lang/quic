@@ -264,7 +264,7 @@ impl Connection
 
         for p in acked.view()
             for f in p.frames.view()
-                self.on_stream_frame_acked(f)
+                if f is RetireCid(_) then self.cids.retire_owed -= 1 else self.on_stream_frame_acked(f)
 
             if !p.in_flight then continue
 
@@ -318,6 +318,9 @@ impl Connection
                     HandshakeDone -> self.handshake_done_pending = true
                     Ack(_) -> ()
                     Datagram -> self.events.push(Event.DatagramLost)
+                    NewCid(seq) -> self.on_new_cid_lost(seq)
+                    RetireCid(seq) -> self.cids.retiring.push(seq)
+                    NewToken -> self.new_token_pending = true
                     _ -> self.on_stream_frame_lost(f)
         end for
 

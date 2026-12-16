@@ -1,0 +1,363 @@
+module sh.sysl.quic
+@tests
+
+import sysl.rand.rng
+
+// Packet headers and packet numbers: RFC 9000 appendices A.2 and A.3, every header form written and
+// read back, coalesced packets, and truncated or malformed headers refused without a trap.
+
+@test
+packet_number_lengths_follow_rfc_9000_a2()
+    // A.2's examples: 29,519 numbers unacknowledged need 16 bits; 65,611 need 24.
+    assert_eq(pn_len(0xac5c02, Some(0xabe8b3)), 2)
+    assert_eq(pn_len(0xace8fe, Some(0xabe8b3)), 3)
+    // At each boundary, twice the unacknowledged count must fit: 128 in one byte, 129 not.
+    assert_eq(pn_len(127, None), 1)
+    assert_eq(pn_len(128, None), 2)
+    assert_eq(pn_len(1000 + 128, Some(1000)), 1)
+    assert_eq(pn_len(1000 + 129, Some(1000)), 2)
+    assert_eq(pn_len(1000 + 0x8000, Some(1000)), 2)
+    assert_eq(pn_len(1000 + 0x8001, Some(1000)), 3)
+    assert_eq(pn_len(1000 + 0x800000, Some(1000)), 3)
+    assert_eq(pn_len(1000 + 0x800001, Some(1000)), 4)
+    assert_eq(pn_len(MAX_VARINT, None), 4)
+    // A number at or below the largest acknowledged is the caller's mistake; it still answers.
+    assert_eq(pn_len(5, Some(9)), 1)
+end packet_number_lengths_follow_rfc_9000_a2
+
+@test
+packet_numbers_decode_as_rfc_9000_a3()
+    // A.3's example.
+    assert_eq(decode_pn(Some(0xa82f30ea), 0x9b32, 2), 0xa82f9b32)
+    // Nothing received yet: the window is centred on 0.
+    assert_eq(decode_pn(None, 0, 1), 0)
+    assert_eq(decode_pn(None, 0xff, 1), 0xff)
+    // Wrapping forward past a byte boundary, and back below one.
+    assert_eq(decode_pn(Some(0xff), 0x00, 1), 0x100)
+    assert_eq(decode_pn(Some(0x100), 0xff, 1), 0xff)
+    assert_eq(decode_pn(Some(0x17f), 0x00, 1), 0x200)
+    assert_eq(decode_pn(Some(0x180), 0x80, 1), 0x180)
+    // Never past 2^62 - 1, and never below 0.
+    assert_eq(decode_pn(Some(MAX_VARINT - 1), 0xff, 1), MAX_VARINT)
+    assert_eq(decode_pn(Some(MAX_VARINT - 0x10), 0x00, 1), MAX_VARINT - 0xff)
+    assert_eq(decode_pn(Some(1), 0xff, 1), 0xff)
+end packet_numbers_decode_as_rfc_9000_a3
+
+@test
+a_packet_number_survives_truncation_whatever_the_gap()
+    var g = rng(9000, 3)
+    var store = [u8(0); 4]
+
+    for i in 0..<20000
+        val acked = u62(g.below(1u64 << 40))
+        val pn = acked + 1 + u62(g.below(if g.boolean() then 200 else 1u64 << 30))
+        val len = pn_len(pn, Some(acked))
+        var e = encoder(store)
+
+        assert(put_pn(&e, pn, len))
+
+        var r = reader(store[..<len])
+        val truncated = read_pn(&r, len).unwrap()
+        // The receiver has seen anything from what was acknowledged up to the one before.
+        val largest = acked + u62(g.below(u64(pn - acked)))
+
+        assert_eq(decode_pn(Some(largest), truncated, len), pn, s"pn $pn acked $acked largest $largest len $len")
+end a_packet_number_survives_truncation_whatever_the_gap
+
+private cid(b: []const u8) -> ConnectionId = connection_id(b).unwrap()
+
+// An Initial with a token, a Handshake and a 1-RTT packet in one datagram, each with a few payload
+// bytes and room for a 16-byte tag.
+private coalesced(store: []u8) -> usize
+    var e = encoder(store)
+    val dcid = cid([u8(1), 2, 3, 4, 5, 6, 7, 8])
+    val scid = cid([u8(9), 9])
+
+    val m1 = begin_long(&e, Initial, QUIC_V1, dcid, scid, "tok".bytes, 0, 1).unwrap()
+
+    e.put_bytes("crypto".bytes)
+    assert(finish_packet(&e, m1, 16))
+    e.put_bytes([u8(0xee); 16])
+
+    val m2 = begin_long(&e, Handshake, QUIC_V1, dcid, scid, "".bytes, 0x1234, 2).unwrap()
+
+    e.put_bytes("hs".bytes)
+    assert(finish_packet(&e, m2, 16))
+    e.put_bytes([u8(0xee); 16])
+
+    val m3 = begin_short(&e, dcid, true, true, 0xabcdef, 3).unwrap()
+
+    e.put_bytes("one rtt".bytes)
+    assert(finish_packet(&e, m3, 16))
+    e.put_bytes([u8(0xee); 16])
+    e.pos
+end coalesced
+
+@test
+coalesced_packets_are_found_in_order()
+    var store = [u8(0); 256]
+    val n = coalesced(store)
+    var ps = packets(store[..<n], 8)
+
+    val a = ps.next().unwrap().unwrap()
+
+    assert_eq(a.kind, Initial)
+    assert_eq(a.version, QUIC_V1)
+    assert(a.dcid == [u8(1), 2, 3, 4, 5, 6, 7, 8])
+    assert(a.scid == [u8(9), 9])
+    assert(a.token == "tok".bytes)
+    assert_eq(a.start, 0)
+    assert_eq(a.first, 0xc0)
+    // first, version, 1 + 8, 1 + 2, token length and token, a two-byte Length.
+    assert_eq(a.pn_offset, 1 + 4 + 9 + 3 + 4 + 2)
+    assert_eq(a.end, a.pn_offset + 1 + 6 + 16)
+
+    var r = reader(store[..<n])
+
+    r.pos = a.pn_offset
+    assert_eq(read_pn(&r, pn_len_of(a.first)), Some(0u32))
+
+    val b = ps.next().unwrap().unwrap()
+
+    assert_eq(b.kind, Handshake)
+    assert_eq(b.start, a.end)
+    assert(b.token.len == 0)
+    assert_eq(pn_len_of(b.first), 2)
+    assert_eq(b.end, b.pn_offset + 2 + 2 + 16)
+    r.pos = b.pn_offset
+    assert_eq(read_pn(&r, 2), Some(0x1234u32))
+
+    val c = ps.next().unwrap().unwrap()
+
+    assert_eq(c.kind, OneRtt)
+    assert_eq(c.start, b.end)
+    assert_eq(c.first, 0x40 | 0x20 | 0x04 | 0x02)
+    assert(c.dcid == [u8(1), 2, 3, 4, 5, 6, 7, 8])
+    assert_eq(c.pn_offset, c.start + 9)
+    assert_eq(c.end, n)
+    r.pos = c.pn_offset
+    assert_eq(read_pn(&r, 3), Some(0xabcdefu32))
+    assert(ps.next().is_none())
+end coalesced_packets_are_found_in_order
+
+@test
+a_datagram_cut_short_yields_what_parsed_then_truncated()
+    var store = [u8(0); 256]
+    val n = coalesced(store)
+    var whole = packets(store[..<n], 8)
+    val first_end = whole.next().unwrap().unwrap().end
+    val second_end = whole.next().unwrap().unwrap().end
+
+    for cut in 1..<n
+        var ps = packets(store[..<cut], 8)
+        var found = 0
+
+        loop
+            val item = ps.next()
+
+            if item.is_none() then break
+
+            item.unwrap() match
+                Ok(h) ->
+                    assert(h.end <= cut)
+                    found += 1
+                Err(e) ->
+                    assert_eq(e, Truncated, s"cut $cut")
+                    assert(ps.next().is_none(), "nothing after an error")
+
+        // A cut inside the long headers loses the packet it cuts; past them, the short header
+        // takes whatever is left.
+        val want = if cut < first_end then 0 elif cut < second_end then 1 elif cut < second_end + 9 then 2 else 3
+
+        assert_eq(found, want, s"cut $cut")
+end a_datagram_cut_short_yields_what_parsed_then_truncated
+
+@test
+the_length_field_grows_with_the_room()
+    var big = [u8(0); 20000]
+    var e = encoder(big)
+    val m = begin_long(&e, Handshake, QUIC_V1, cid([u8(1)]), empty_cid(), "".bytes, 0, 4).unwrap()
+
+    assert_eq(m.length_size, 4)
+    e.put_bytes([u8(7); 64])
+    e.pos = 17000
+    assert(finish_packet(&e, m, 16))
+    e.pos += 16
+
+    var ps = packets(big[..<e.pos], 0)
+    val h = ps.next().unwrap().unwrap()
+
+    assert_eq(h.end, 17016)
+
+    // On two bytes, a packet over 16383 bytes does not fit, and the Length is left alone.
+    val before = big[m.length_at..<m.length_at + 4]
+    var kept = [u8(0); 4]
+
+    for i in 0..<4
+        kept[i] = before[i]
+
+    e.pos = 17000
+    assert(!finish_packet(&e, PacketMark(m.start, m.length_at, 2, m.pn_offset, 4), 16))
+    assert(big[m.length_at..<m.length_at + 4] == kept)
+
+    var small = encoder(big[..<1000])
+    val s = begin_long(&small, Handshake, QUIC_V1, cid([u8(1)]), empty_cid(), "".bytes, 0, 1).unwrap()
+
+    assert_eq(s.length_size, 2)
+    small.pos = 900
+    assert(finish_packet(&small, s, 16))
+end the_length_field_grows_with_the_room
+
+@test
+headers_that_cannot_be_written_write_nothing()
+    var store = [u8(0xaa); 64]
+    var e = encoder(store)
+    val id = cid([u8(1), 2])
+
+    assert(begin_long(&e, Retry, QUIC_V1, id, id, "".bytes, 0, 1).is_none())
+    assert(begin_long(&e, OneRtt, QUIC_V1, id, id, "".bytes, 0, 1).is_none())
+    assert(begin_long(&e, Handshake, QUIC_V1, id, id, "t".bytes, 0, 1).is_none(), "only an Initial has a token")
+    assert(begin_long(&e, Initial, QUIC_V1, id, id, "".bytes, 0, 0).is_none())
+    assert(begin_long(&e, Initial, QUIC_V1, id, id, "".bytes, 0, 5).is_none())
+    assert(begin_short(&e, id, false, false, 0, 0).is_none())
+    assert(begin_short(&e, id, false, false, 0, 5).is_none())
+    assert_eq(e.pos, 0)
+
+    for k in 0..<16
+        var tight = encoder(store[..<k])
+
+        assert(begin_long(&tight, Initial, QUIC_V1, id, id, "tok".bytes, 0, 4).is_none() || k >= 16)
+        assert_eq(tight.pos, 0)
+
+    for k in 0..<7
+        var tight = encoder(store[..<k])
+
+        assert(begin_short(&tight, id, false, false, 0, 4).is_none())
+        assert_eq(tight.pos, 0)
+
+    assert(!put_pn(&e, 1, 0))
+    assert(!put_pn(&e, 1, 5))
+
+    var r = reader(store)
+
+    assert(read_pn(&r, 0).is_none())
+    assert(read_pn(&r, 5).is_none())
+    assert_eq(r.pos, 0)
+end headers_that_cannot_be_written_write_nothing
+
+@test
+retry_and_version_negotiation_round_trip()
+    var store = [u8(0); 128]
+    var e = encoder(store)
+    val tag = [u8(0x5a); 16]
+
+    assert(put_retry(&e, QUIC_V1, cid([u8(1)]), cid([u8(2), 3]), "retry token".bytes, tag))
+
+    var ps = packets(e.written(), 0)
+    val h = ps.next().unwrap().unwrap()
+
+    assert_eq(h.kind, Retry)
+    assert(h.token == "retry token".bytes)
+    assert(h.retry_tag == tag)
+    assert(!h.is_protected())
+    assert(ps.next().is_none())
+
+    assert(!put_retry(&e, QUIC_V1, cid([u8(1)]), cid([u8(2)]), "".bytes, tag), "an empty token")
+    assert(!put_retry(&e, QUIC_V1, cid([u8(1)]), cid([u8(2)]), "t".bytes, tag[..<15]))
+
+    // A Retry with no token, or not even a tag, is refused (§17.2.5.2).
+    for cut in 0..<17
+        var q = reader(store[..<1 + 4 + 2 + 3 + cut])
+
+        assert_eq(parse_header(&q, 0), Err(Malformed), s"cut $cut")
+
+    // Version Negotiation echoes connection IDs of any length up to 255.
+    var long_id = [u8(0x33); 255]
+    var vn_store = [u8(0); 600]
+    var v = encoder(vn_store)
+
+    assert(put_version_negotiation(&v, 0xff, long_id, "".bytes, [QUIC_V1, 0x6b3343cf]))
+    assert_eq(vn_store[0] & 0x80, 0x80)
+
+    var vs = packets(v.written(), 0)
+    val vn = vs.next().unwrap().unwrap()
+
+    assert_eq(vn.kind, VersionNegotiation)
+    assert_eq(vn.dcid.len, 255)
+    assert_eq(vn.version_count(), 2)
+    assert_eq(vn.version_at(0), QUIC_V1)
+    assert_eq(vn.version_at(1), 0x6b3343cf)
+
+    var none = encoder(vn_store)
+
+    assert(!put_version_negotiation(&none, 0, "".bytes, "".bytes, []))
+    assert_eq(none.pos, 0)
+
+    // A list that is not a whole number of versions, or empty.
+    var cut = reader(v.written()[..<v.pos - 1])
+
+    assert_eq(parse_header(&cut, 0), Err(Malformed))
+
+    var empty = reader(v.written()[..<v.pos - 8])
+
+    assert_eq(parse_header(&empty, 0), Err(Malformed))
+end retry_and_version_negotiation_round_trip
+
+@test
+malformed_headers_are_refused_with_their_reason()
+    // A short header with the fixed bit clear, and one shorter than its connection ID.
+    var a = reader([u8(0x00), 1, 2])
+
+    assert_eq(parse_header(&a, 2), Err(FixedBitClear))
+
+    var b = reader([u8(0x40), 1])
+
+    assert_eq(parse_header(&b, 2), Err(Truncated))
+
+    // A version 1 long header with the fixed bit clear, or a 21-byte connection ID.
+    var c = reader([u8(0x80), 0, 0, 0, 1, 0, 0, 0])
+
+    assert_eq(parse_header(&c, 0), Err(FixedBitClear))
+
+    var long = [u8(0); 40]
+
+    long[0] = 0xc0
+    long[4] = 1
+    long[5] = 21
+
+    var d = reader(long)
+
+    assert_eq(parse_header(&d, 0), Err(ConnectionIdTooLong))
+
+    // Another version keeps its 21-byte ID: only the invariant fields are read.
+    long[4] = 2
+
+    var u = reader(long)
+    val h = parse_header(&u, 0).unwrap()
+
+    assert_eq(h.kind, Unsupported)
+    assert_eq(h.version, 2u32)
+    assert_eq(h.dcid.len, 21)
+    assert_eq(h.end, 40)
+
+    // A Length running past the datagram.
+    var store = [u8(0); 64]
+    var e = encoder(store)
+    val m = begin_long(&e, Handshake, QUIC_V1, cid([u8(1)]), empty_cid(), "".bytes, 0, 1).unwrap()
+
+    e.put_bytes("x".bytes)
+    finish_packet(&e, m, 16)
+
+    var t = reader(store[..<e.pos])
+
+    assert_eq(parse_header(&t, 0), Err(Truncated))
+
+    var whole = reader(store[..<e.pos + 16])
+
+    assert(parse_header(&whole, 0).is_ok())
+
+    // An Initial whose token length runs past the datagram.
+    var i = reader([u8(0xc0), 0, 0, 0, 1, 0, 0, 0x05, 1, 2])
+
+    assert_eq(parse_header(&i, 0), Err(Truncated))
+end malformed_headers_are_refused_with_their_reason

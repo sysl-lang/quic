@@ -50,6 +50,19 @@ impl Hash for ConnectionId
         hash_u64(h)
     end hash
 
+// Shown as its bytes in lower-case hex, as packet traces print it; the empty ID as nothing.
+impl Display for ConnectionId
+    display(self, out: *Writer, fmt: FormatSpec)
+        val digits = "0123456789abcdef".bytes
+        var text = [u8(0); 40]
+
+        for i in 0..<usize(self.len)
+            text[2 * i] = digits[usize(self.bytes[i] >> 4)]
+            text[2 * i + 1] = digits[usize(self.bytes[i] & 0xf)]
+
+        out.write(text[..<2 * usize(self.len)])
+    end display
+
 // A connection ID of these bytes, or `None` when there are more than 20.
 connection_id(b: []const u8) -> Option[ConnectionId]
     if b.len > MAX_CID_LEN then return None
@@ -108,6 +121,10 @@ impl Eq for ResetToken
 
         diff == 0
     end eq
+
+// Shown without its bytes, which are a secret a log must not leak.
+impl Display for ResetToken
+    display(self, out: *Writer, fmt: FormatSpec) = display_str("ResetToken(..)", out, fmt)
 
 // A reset token of these bytes, or `None` unless there are exactly 16.
 reset_token(b: []const u8) -> Option[ResetToken]

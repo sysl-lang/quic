@@ -1,0 +1,444 @@
+module sh.sysl.quic
+
+// Frames (RFC 9000 §19, and DATAGRAM from RFC 9221): decoding to a `Frame` and encoding one.
+//
+// **Decoding allocates nothing.** STREAM, CRYPTO, NEW_TOKEN, DATAGRAM and the reason of a
+// CONNECTION_CLOSE are views of the packet's payload, and so are an ACK's ranges, which are walked in
+// place by `AckFrame.ranges`. A frame lives only as long as the datagram it came in: data that must
+// outlast it is copied by whoever keeps it.
+//
+// **Every rule a frame's own bytes can break is checked here**, and answered with the transport error
+// the RFC names for it. Rules that need connection state (flow control, stream limits, which frames
+// a packet type may carry) are the connection's.
+
+// The most streams of one kind a peer may allow or ask for (RFC 9000 §19.11, §19.14).
+val MAX_STREAM_COUNT: u62 = 0x1000000000000000
+
+// The counts of ECN marks an ACK_ECN frame reports (RFC 9000 §19.3.2).
+struct EcnCounts derives Eq, Display
+    ect0: u62
+    ect1: u62
+    ce: u62
+
+// An ACK frame (RFC 9000 §19.3). The first range is held decoded; the rest stay as the wire's Gap and
+// ACK Range Length pairs, already checked to stay at or above 0, and `ranges` walks them.
+struct AckFrame derives Eq, Display
+    largest: u62
+    // The ack delay as sent, before the peer's `ack_delay_exponent` scales it.
+    delay: u62
+    first_range: u62
+    // How many Gap and ACK Range Length pairs follow the first range.
+    range_count: u62
+    pairs: []const u8
+    ecn: Option[EcnCounts]
+
+    // Every acknowledged range, highest first.
+    ranges(self) -> AckRanges = AckRanges(reader(self.pairs), self.largest - self.first_range, self.range_count, Some(Range(self.largest - self.first_range, self.largest)))
+
+    // The smallest packet number acknowledged.
+    smallest(self) -> u62
+        var it = self.ranges()
+        var lo = self.largest
+
+        while it.next() is Some(r)
+            lo = r.lo
+
+        lo
+    end smallest
+end AckFrame
+
+// The ranges of an `AckFrame`, highest first.
+struct AckRanges
+    r: Reader
+    // The low end of the range last answered.
+    lo: u62
+    left: u62
+    first: Option[Range]
+
+    next(*self) -> Option[Range]
+        if self.first is Some(f)
+            self.first = None
+            return Some(f)
+
+        if self.left == 0 then return None
+
+        // Already checked when the frame was decoded; a failure here only ends the walk.
+        val gap = self.r.varint()?
+        val len = self.r.varint()?
+
+        if u64(gap) + 2 > u64(self.lo) then return None
+
+        val hi = self.lo - gap - 2
+
+        if len > hi then return None
+
+        self.lo = hi - len
+        self.left -= 1
+        Some(Range(self.lo, hi))
+    end next
+end AckRanges
+
+enum Frame derives Eq, Display
+    // A run of PADDING bytes, as one frame.
+    Padding(len: usize)
+    Ping
+    Ack(ack: AckFrame)
+    ResetStream(stream_id: u62, error_code: u62, final_size: u62)
+    StopSending(stream_id: u62, error_code: u62)
+    Crypto(offset: u62, data: []const u8)
+    NewToken(token: []const u8)
+    Stream(stream_id: u62, offset: u62, data: []const u8, fin: bool)
+    MaxData(max: u62)
+    MaxStreamData(stream_id: u62, max: u62)
+    MaxStreams(bidi: bool, max: u62)
+    DataBlocked(limit: u62)
+    StreamDataBlocked(stream_id: u62, limit: u62)
+    StreamsBlocked(bidi: bool, limit: u62)
+    NewConnectionId(seq: u62, retire_prior_to: u62, id: ConnectionId, token: ResetToken)
+    RetireConnectionId(seq: u62)
+    PathChallenge(data: [8]u8)
+    PathResponse(data: [8]u8)
+    // CONNECTION_CLOSE of type 0x1c: a transport error, and the type of the frame that caused it.
+    ConnectionClose(error_code: u62, frame_type: u62, reason: []const u8)
+    // CONNECTION_CLOSE of type 0x1d: the application's error.
+    ApplicationClose(error_code: u62, reason: []const u8)
+    HandshakeDone
+    Datagram(data: []const u8)
+
+    // The frame's type as `put` writes it. A STREAM frame is written with its Length, and with its
+    // Offset only when it is not 0; a DATAGRAM, with its Length.
+    frame_type(self) -> u62 =
+        self match
+            Padding(_) -> 0x00
+            Ping -> 0x01
+            Ack(a) -> if a.ecn.is_some() then 0x03 else 0x02
+            ResetStream(_, _, _) -> 0x04
+            StopSending(_, _) -> 0x05
+            Crypto(_, _) -> 0x06
+            NewToken(_) -> 0x07
+            Stream(_, offset, _, fin) -> 0x0a | (if offset > 0 then 0x04 else 0) | (if fin then 0x01 else 0)
+            MaxData(_) -> 0x10
+            MaxStreamData(_, _) -> 0x11
+            MaxStreams(bidi, _) -> if bidi then 0x12 else 0x13
+            DataBlocked(_) -> 0x14
+            StreamDataBlocked(_, _) -> 0x15
+            StreamsBlocked(bidi, _) -> if bidi then 0x16 else 0x17
+            NewConnectionId(_, _, _, _) -> 0x18
+            RetireConnectionId(_) -> 0x19
+            PathChallenge(_) -> 0x1a
+            PathResponse(_) -> 0x1b
+            ConnectionClose(_, _, _) -> 0x1c
+            ApplicationClose(_, _) -> 0x1d
+            HandshakeDone -> 0x1e
+            Datagram(_) -> 0x31
+
+    // Whether a packet carrying only frames like this one is ack-eliciting (RFC 9000 §13.2.1).
+    is_ack_eliciting(self) -> bool =
+        self match
+            Padding(_) | Ack(_) | ConnectionClose(_, _, _) | ApplicationClose(_, _) -> false
+            _ -> true
+
+    // Writes the frame. `false`, and nothing written, when there is no room or the frame breaks a rule
+    // `decode_frame` would refuse it for.
+    put(self, e: *Encoder) -> bool
+        val start = e.pos
+        val ok = self.put_parts(e)
+
+        if !ok then e.pos = start
+
+        ok
+    end put
+
+    private put_parts(self, e: *Encoder) -> bool =
+        self match
+            Padding(n) ->
+                if n > e.remaining() then return false
+
+                for i in 0..<n
+                    e.out[e.pos + i] = 0
+
+                e.pos += n
+                true
+            Ping -> e.put_u8(0x01)
+            Ack(a) ->
+                var ok = e.put_u8(u8(self.frame_type())) && e.put_varint(a.largest) && e.put_varint(a.delay)
+
+                ok = ok && e.put_varint(a.range_count) && e.put_varint(a.first_range) && e.put_bytes(a.pairs)
+
+                if a.ecn is Some(c) then ok = ok && put_ecn(e, c)
+
+                ok
+            ResetStream(id, code, size) -> e.put_u8(0x04) && e.put_varint(id) && e.put_varint(code) && e.put_varint(size)
+            StopSending(id, code) -> e.put_u8(0x05) && e.put_varint(id) && e.put_varint(code)
+            Crypto(offset, data) ->
+                u64(offset) + u64(data.len) <= u64(MAX_VARINT) && e.put_u8(0x06) && e.put_varint(offset) && e.put_varint(u62(data.len)) && e.put_bytes(data)
+            NewToken(token) -> token.len > 0 && e.put_u8(0x07) && e.put_varint(u62(token.len)) && e.put_bytes(token)
+            Stream(id, offset, data, fin) -> put_stream(e, id, offset, data, fin, false)
+            MaxData(max) -> e.put_u8(0x10) && e.put_varint(max)
+            MaxStreamData(id, max) -> e.put_u8(0x11) && e.put_varint(id) && e.put_varint(max)
+            MaxStreams(_, max) -> max <= MAX_STREAM_COUNT && e.put_u8(u8(self.frame_type())) && e.put_varint(max)
+            DataBlocked(limit) -> e.put_u8(0x14) && e.put_varint(limit)
+            StreamDataBlocked(id, limit) -> e.put_u8(0x15) && e.put_varint(id) && e.put_varint(limit)
+            StreamsBlocked(_, limit) -> limit <= MAX_STREAM_COUNT && e.put_u8(u8(self.frame_type())) && e.put_varint(limit)
+            NewConnectionId(seq, rpt, id, token) ->
+                // The token's bytes are sliced directly: `ResetToken.view` takes `*self`, which a
+                // pattern binding is not.
+                !id.is_empty() && rpt <= seq && e.put_u8(0x18) && e.put_varint(seq) && e.put_varint(rpt) && id.put_with_len(e) && e.put_bytes(token.bytes[..])
+            RetireConnectionId(seq) -> e.put_u8(0x19) && e.put_varint(seq)
+            PathChallenge(data) -> e.put_u8(0x1a) && e.put_bytes(data[..])
+            PathResponse(data) -> e.put_u8(0x1b) && e.put_bytes(data[..])
+            ConnectionClose(code, ty, reason) ->
+                e.put_u8(0x1c) && e.put_varint(code) && e.put_varint(ty) && e.put_varint(u62(reason.len)) && e.put_bytes(reason)
+            ApplicationClose(code, reason) -> e.put_u8(0x1d) && e.put_varint(code) && e.put_varint(u62(reason.len)) && e.put_bytes(reason)
+            HandshakeDone -> e.put_u8(0x1e)
+            Datagram(data) -> put_datagram(e, data, false)
+end Frame
+
+private put_ecn(e: *Encoder, c: EcnCounts) -> bool = e.put_varint(c.ect0) && e.put_varint(c.ect1) && e.put_varint(c.ce)
+
+private ecn_len(ecn: Option[EcnCounts]) -> usize =
+    ecn match
+        Some(c) -> varint_len(c.ect0) + varint_len(c.ect1) + varint_len(c.ce)
+        None -> 0
+
+// Writes a STREAM frame. A `last` frame omits its Length and runs to the end of the packet. `false`,
+// and nothing written, when there is no room or the stream's end would pass 2^62 - 1.
+put_stream(e: *Encoder, stream_id: u62, offset: u62, data: []const u8, fin: bool, last: bool) -> bool
+    if u64(offset) + u64(data.len) > u64(MAX_VARINT) then return false
+
+    val start = e.pos
+    val ty = 0x08 | (if offset > 0 then u8(0x04) else 0) | (if last then u8(0) else 0x02) | (if fin then u8(0x01) else 0)
+    var ok = e.put_u8(ty) && e.put_varint(stream_id)
+
+    if offset > 0 then ok = ok && e.put_varint(offset)
+    if !last then ok = ok && e.put_varint(u62(data.len))
+
+    ok = ok && e.put_bytes(data)
+
+    if !ok then e.pos = start
+
+    ok
+end put_stream
+
+// Writes a DATAGRAM frame (RFC 9221 §4); a `last` one omits its Length. `false`, and nothing written,
+// when there is no room.
+put_datagram(e: *Encoder, data: []const u8, last: bool) -> bool
+    val start = e.pos
+    val ok = (if last then e.put_u8(0x30) else e.put_u8(0x31) && e.put_varint(u62(data.len))) && e.put_bytes(data)
+
+    if !ok then e.pos = start
+
+    ok
+end put_datagram
+
+// Writes an ACK frame for the packet numbers in `set`, read from the top (RFC 9000 §19.3), with ECN
+// counts when given. When the room left cannot hold every range, the lowest are left out, as the
+// newest packets matter most. `false`, and nothing written, for an empty set or no room for the
+// highest range.
+put_ack(e: *Encoder, set: RangeSet, delay: u62, ecn: Option[EcnCounts]) -> bool
+    if set.is_empty() then return false
+
+    val n = set.len()
+    val top = set.at(n - 1)
+    val head = 1 + varint_len(top.hi) + varint_len(delay) + varint_len(u62(n - 1)) + varint_len(top.hi - top.lo) + ecn_len(ecn)
+
+    if head > e.remaining() then return false
+
+    var room = e.remaining() - head
+    var count = usize(0)
+    var lo = top.lo
+
+    for k in 1..<n
+        val r = set.at(n - 1 - k)
+        val size = varint_len(lo - r.hi - 2) + varint_len(r.hi - r.lo)
+
+        if size > room then break
+
+        room -= size
+        count += 1
+        lo = r.lo
+
+    e.put_u8(if ecn.is_some() then 0x03 else 0x02)
+    e.put_varint(top.hi)
+    e.put_varint(delay)
+    e.put_varint(u62(count))
+    e.put_varint(top.hi - top.lo)
+    lo = top.lo
+
+    for k in 1..count
+        val r = set.at(n - 1 - k)
+
+        e.put_varint(lo - r.hi - 2)
+        e.put_varint(r.hi - r.lo)
+        lo = r.lo
+
+    if ecn is Some(c) then put_ecn(e, c)
+
+    true
+end put_ack
+
+private field(r: *Reader) -> Result[u62, TransportError] = r.varint().ok_or(FrameEncodingError)
+
+private view(r: *Reader, n: u62) -> Result[[]const u8, TransportError]
+    if u64(n) > u64(r.remaining()) then return Err(FrameEncodingError)
+
+    Ok(r.bytes(usize(n)).unwrap())
+end view
+
+// Decodes one frame at the reader's position. On an error the position is where it was.
+//
+// | refused | answer |
+// |---|---|
+// | input ending inside the frame; an unknown type; an ACK range below 0; an empty NEW_TOKEN; a connection ID of 0 or over 20 bytes, or Retire Prior To above the sequence number; a stream count over 2^60; a stream's end past 2^62 - 1 | FRAME_ENCODING_ERROR |
+// | a CRYPTO frame's end past 2^62 - 1 | CRYPTO_BUFFER_EXCEEDED |
+// | a frame type encoded longer than it needs (§12.4) | PROTOCOL_VIOLATION |
+decode_frame(r: *Reader) -> Result[Frame, TransportError]
+    val start = r.pos
+    val f = decode_at(r)
+
+    if f.is_err() then r.pos = start
+
+    f
+end decode_frame
+
+private decode_at(r: *Reader) -> Result[Frame, TransportError]
+    val start = r.pos
+    val ty = field(r)?
+
+    if r.pos - start != varint_len(ty) then return Err(ProtocolViolation)
+
+    ty match
+        0x00 ->
+            var n = usize(1)
+
+            while !r.is_empty() && r.data[r.pos] == 0
+                r.pos += 1
+                n += 1
+
+            Ok(Padding(n))
+        0x01 -> Ok(Ping)
+        0x02 | 0x03 -> decode_ack(r, ty == 0x03)
+        0x04 ->
+            val id = field(r)?
+            val code = field(r)?
+
+            Ok(ResetStream(id, code, field(r)?))
+        0x05 ->
+            val id = field(r)?
+
+            Ok(StopSending(id, field(r)?))
+        0x06 ->
+            val offset = field(r)?
+            val data = view(r, field(r)?)?
+
+            if u64(offset) + u64(data.len) > u64(MAX_VARINT) then return Err(CryptoBufferExceeded)
+
+            Ok(Crypto(offset, data))
+        0x07 ->
+            val token = view(r, field(r)?)?
+
+            if token.len == 0 then return Err(FrameEncodingError)
+
+            Ok(NewToken(token))
+        0x08..0x0f ->
+            val id = field(r)?
+            val offset = if ty & 0x04 != 0 then field(r)? else 0
+            val data = if ty & 0x02 != 0 then view(r, field(r)?)? else r.bytes(r.remaining()).unwrap()
+
+            if u64(offset) + u64(data.len) > u64(MAX_VARINT) then return Err(FrameEncodingError)
+
+            Ok(Stream(id, offset, data, ty & 0x01 != 0))
+        0x10 -> Ok(MaxData(field(r)?))
+        0x11 ->
+            val id = field(r)?
+
+            Ok(MaxStreamData(id, field(r)?))
+        0x12 | 0x13 ->
+            val max = field(r)?
+
+            if max > MAX_STREAM_COUNT then return Err(FrameEncodingError)
+
+            Ok(MaxStreams(ty == 0x12, max))
+        0x14 -> Ok(DataBlocked(field(r)?))
+        0x15 ->
+            val id = field(r)?
+
+            Ok(StreamDataBlocked(id, field(r)?))
+        0x16 | 0x17 ->
+            val limit = field(r)?
+
+            if limit > MAX_STREAM_COUNT then return Err(FrameEncodingError)
+
+            Ok(StreamsBlocked(ty == 0x16, limit))
+        0x18 ->
+            val seq = field(r)?
+            val rpt = field(r)?
+            val n = r.u8().ok_or(FrameEncodingError)?
+
+            if n == 0 || usize(n) > MAX_CID_LEN || rpt > seq then return Err(FrameEncodingError)
+
+            val id = read_cid(r, usize(n)).ok_or(FrameEncodingError)?
+            val token = reset_token(view(r, u62(RESET_TOKEN_LEN))?).unwrap()
+
+            Ok(NewConnectionId(seq, rpt, id, token))
+        0x19 -> Ok(RetireConnectionId(field(r)?))
+        0x1a | 0x1b ->
+            val b = view(r, 8)?
+            var data = [u8(0); 8]
+
+            for i in 0..<8
+                data[i] = b[i]
+
+            Ok(if ty == 0x1a then PathChallenge(data) else PathResponse(data))
+        0x1c ->
+            val code = field(r)?
+            val frame_type = field(r)?
+
+            Ok(ConnectionClose(code, frame_type, view(r, field(r)?)?))
+        0x1d ->
+            val code = field(r)?
+
+            Ok(ApplicationClose(code, view(r, field(r)?)?))
+        0x1e -> Ok(HandshakeDone)
+        0x30 -> Ok(Datagram(r.bytes(r.remaining()).unwrap()))
+        0x31 -> Ok(Datagram(view(r, field(r)?)?))
+        _ -> Err(FrameEncodingError)
+end decode_at
+
+private decode_ack(r: *Reader, with_ecn: bool) -> Result[Frame, TransportError]
+    val largest = field(r)?
+    val delay = field(r)?
+    val count = field(r)?
+    val first = field(r)?
+
+    if first > largest then return Err(FrameEncodingError)
+
+    val pairs_at = r.pos
+    var lo = largest - first
+    var left = count
+
+    // Each pair is at least two bytes, so a count larger than the input ends at its end.
+    while left > 0
+        val gap = field(r)?
+        val len = field(r)?
+
+        if u64(gap) + 2 > u64(lo) then return Err(FrameEncodingError)
+
+        val hi = lo - gap - 2
+
+        if len > hi then return Err(FrameEncodingError)
+
+        lo = hi - len
+        left -= 1
+
+    val pairs = r.data[pairs_at..<r.pos]
+    var ecn: Option[EcnCounts] = None
+
+    if with_ecn
+        val ect0 = field(r)?
+        val ect1 = field(r)?
+
+        ecn = Some(EcnCounts(ect0, ect1, field(r)?))
+
+    Ok(Ack(AckFrame(largest, delay, first, count, pairs, ecn)))
+end decode_ack

@@ -7,6 +7,77 @@ enum Congestion
     NewReno
     Cubic
 
+// The protocol's own error space (RFC 9000 §20.1): what a CONNECTION_CLOSE of type 0x1c carries, and
+// what a decoder answers when the peer's bytes break a rule.
+enum TransportError derives Eq, Display
+    NoError
+    InternalError
+    ConnectionRefused
+    FlowControlError
+    StreamLimitError
+    StreamStateError
+    FinalSizeError
+    FrameEncodingError
+    TransportParameterError
+    ConnectionIdLimitError
+    ProtocolViolation
+    InvalidToken
+    ApplicationError
+    CryptoBufferExceeded
+    KeyUpdateError
+    AeadLimitReached
+    NoViablePath
+    // A TLS alert, sent as 0x0100 + the alert (RFC 9001 §4.8).
+    Crypto(alert: u8)
+
+    // The code on the wire.
+    code(self) -> u62 =
+        self match
+            NoError -> 0x00
+            InternalError -> 0x01
+            ConnectionRefused -> 0x02
+            FlowControlError -> 0x03
+            StreamLimitError -> 0x04
+            StreamStateError -> 0x05
+            FinalSizeError -> 0x06
+            FrameEncodingError -> 0x07
+            TransportParameterError -> 0x08
+            ConnectionIdLimitError -> 0x09
+            ProtocolViolation -> 0x0a
+            InvalidToken -> 0x0b
+            ApplicationError -> 0x0c
+            CryptoBufferExceeded -> 0x0d
+            KeyUpdateError -> 0x0e
+            AeadLimitReached -> 0x0f
+            NoViablePath -> 0x10
+            Crypto(alert) -> 0x0100 + u62(alert)
+end TransportError
+
+// The error a code names, or `None` for a code this version does not define.
+transport_error(code: u62) -> Option[TransportError] =
+    if code >= 0x0100 && code <= 0x01ff then Some(Crypto(u8(code - 0x0100)))
+    elif code > 0x10 then None
+    else
+        Some(
+            code match
+                0x00 -> NoError
+                0x01 -> InternalError
+                0x02 -> ConnectionRefused
+                0x03 -> FlowControlError
+                0x04 -> StreamLimitError
+                0x05 -> StreamStateError
+                0x06 -> FinalSizeError
+                0x07 -> FrameEncodingError
+                0x08 -> TransportParameterError
+                0x09 -> ConnectionIdLimitError
+                0x0a -> ProtocolViolation
+                0x0b -> InvalidToken
+                0x0c -> ApplicationError
+                0x0d -> CryptoBufferExceeded
+                0x0e -> KeyUpdateError
+                0x0f -> AeadLimitReached
+                _ -> NoViablePath)
+
 // When a server answers a first Initial with a Retry, making the client prove its address.
 enum RetryPolicy
     Never

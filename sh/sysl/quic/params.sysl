@@ -1,0 +1,253 @@
+module sh.sysl.quic
+
+// Transport parameters (RFC 9000 §18, and `max_datagram_frame_size` from RFC 9221 §3): what each end
+// announces in the TLS handshake's `quic_transport_parameters` extension.
+//
+// The encoding is a sequence of (id, length, value), every id and length a varint. **Decoding checks
+// everything the parameters' own bytes can break** and answers TRANSPORT_PARAMETER_ERROR: a value
+// whose length disagrees with its encoding, a value out of its range, a parameter sent twice, a
+// server-only parameter from a client, and a required one missing. Comparing the connection IDs with
+// what the packets carried (§7.3) is the connection's. A parameter this end does not know is skipped,
+// as §18.1 requires, and that includes the reserved ids `31 * N + 27` a peer greases with.
+
+// The parameter ids (RFC 9000 §18.2; RFC 9221 §3).
+val PARAM_ORIGINAL_DCID: u62 = 0x00
+val PARAM_MAX_IDLE_TIMEOUT: u62 = 0x01
+val PARAM_STATELESS_RESET_TOKEN: u62 = 0x02
+val PARAM_MAX_UDP_PAYLOAD_SIZE: u62 = 0x03
+val PARAM_INITIAL_MAX_DATA: u62 = 0x04
+val PARAM_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL: u62 = 0x05
+val PARAM_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE: u62 = 0x06
+val PARAM_INITIAL_MAX_STREAM_DATA_UNI: u62 = 0x07
+val PARAM_INITIAL_MAX_STREAMS_BIDI: u62 = 0x08
+val PARAM_INITIAL_MAX_STREAMS_UNI: u62 = 0x09
+val PARAM_ACK_DELAY_EXPONENT: u62 = 0x0a
+val PARAM_MAX_ACK_DELAY: u62 = 0x0b
+val PARAM_DISABLE_ACTIVE_MIGRATION: u62 = 0x0c
+val PARAM_PREFERRED_ADDRESS: u62 = 0x0d
+val PARAM_ACTIVE_CONNECTION_ID_LIMIT: u62 = 0x0e
+val PARAM_INITIAL_SCID: u62 = 0x0f
+val PARAM_RETRY_SCID: u62 = 0x10
+val PARAM_MAX_DATAGRAM_FRAME_SIZE: u62 = 0x20
+
+// The address a server would rather be reached at (RFC 9000 §18.2, §9.6). An address family the
+// server does not offer is all zeros, port included.
+struct PreferredAddress derives Eq, Display
+    ipv4: [4]u8
+    ipv4_port: u16
+    ipv6: [16]u8
+    ipv6_port: u16
+    id: ConnectionId
+    token: ResetToken
+
+// One end's transport parameters. Every integer field holds the RFC's default when the parameter
+// was absent; the times are milliseconds.
+struct TransportParams derives Eq, Display
+    // Server only.
+    original_dcid: Option[ConnectionId]
+    max_idle_timeout: u62
+    // Server only.
+    stateless_reset_token: Option[ResetToken]
+    max_udp_payload_size: u62
+    initial_max_data: u62
+    initial_max_stream_data_bidi_local: u62
+    initial_max_stream_data_bidi_remote: u62
+    initial_max_stream_data_uni: u62
+    initial_max_streams_bidi: u62
+    initial_max_streams_uni: u62
+    ack_delay_exponent: u62
+    max_ack_delay: u62
+    disable_active_migration: bool
+    // Server only.
+    preferred_address: Option[PreferredAddress]
+    active_connection_id_limit: u62
+    // Required of both ends.
+    initial_scid: Option[ConnectionId]
+    // Server only, and only after a Retry.
+    retry_scid: Option[ConnectionId]
+    // 0: DATAGRAM frames are not accepted (RFC 9221).
+    max_datagram_frame_size: u62
+end TransportParams
+
+// The parameters of an end that sent none: every value the RFC's default (§18.2).
+default_params() -> TransportParams =
+    TransportParams(
+        original_dcid = None,
+        max_idle_timeout = 0,
+        stateless_reset_token = None,
+        max_udp_payload_size = 65527,
+        initial_max_data = 0,
+        initial_max_stream_data_bidi_local = 0,
+        initial_max_stream_data_bidi_remote = 0,
+        initial_max_stream_data_uni = 0,
+        initial_max_streams_bidi = 0,
+        initial_max_streams_uni = 0,
+        ack_delay_exponent = 3,
+        max_ack_delay = 25,
+        disable_active_migration = false,
+        preferred_address = None,
+        active_connection_id_limit = 2,
+        initial_scid = None,
+        retry_scid = None,
+        max_datagram_frame_size = 0)
+
+private put_int(e: *Encoder, id: u62, v: u62) -> bool = e.put_varint(id) && e.put_varint(u62(varint_len(v))) && e.put_varint(v)
+
+private put_int_unless(e: *Encoder, id: u62, v: u62, default: u62) -> bool = v == default || put_int(e, id, v)
+
+private put_blob(e: *Encoder, id: u62, b: []const u8) -> bool = e.put_varint(id) && e.put_varint(u62(b.len)) && e.put_bytes(b)
+
+private put_cid(e: *Encoder, id: u62, c: Option[ConnectionId]) -> bool =
+    c match
+        // The bytes are sliced directly: `ConnectionId.view` takes `*self`, which a pattern binding
+        // is not.
+        Some(v) -> put_blob(e, id, v.bytes[..<usize(v.len)])
+        None -> true
+
+private put_preferred(e: *Encoder, a: PreferredAddress) -> bool =
+    e.put_varint(PARAM_PREFERRED_ADDRESS) && e.put_varint(u62(41 + usize(a.id.len))) && e.put_bytes(a.ipv4[..]) && e.put_u16(a.ipv4_port) &&
+        e.put_bytes(a.ipv6[..]) && e.put_u16(a.ipv6_port) && a.id.put_with_len(e) && e.put_bytes(a.token.bytes[..])
+
+// Writes the parameters `p` as the end `from_server` says, leaving out every integer at its default.
+// `false`, and nothing written, when there is no room, when a client's parameters hold a server-only
+// one, or when a value is one `decode_params` would refuse.
+put_params(e: *Encoder, p: TransportParams, from_server: bool) -> bool
+    if !from_server && (p.original_dcid.is_some() || p.stateless_reset_token.is_some() || p.preferred_address.is_some() || p.retry_scid.is_some())
+        return false
+
+    if check_values(p).is_err() then return false
+
+    val start = e.pos
+    var ok = put_cid(e, PARAM_ORIGINAL_DCID, p.original_dcid) && put_int_unless(e, PARAM_MAX_IDLE_TIMEOUT, p.max_idle_timeout, 0)
+
+    if p.stateless_reset_token is Some(t) then ok = ok && put_blob(e, PARAM_STATELESS_RESET_TOKEN, t.bytes[..])
+
+    ok = ok && put_int_unless(e, PARAM_MAX_UDP_PAYLOAD_SIZE, p.max_udp_payload_size, 65527) &&
+        put_int_unless(e, PARAM_INITIAL_MAX_DATA, p.initial_max_data, 0) &&
+        put_int_unless(e, PARAM_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, p.initial_max_stream_data_bidi_local, 0) &&
+        put_int_unless(e, PARAM_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, p.initial_max_stream_data_bidi_remote, 0) &&
+        put_int_unless(e, PARAM_INITIAL_MAX_STREAM_DATA_UNI, p.initial_max_stream_data_uni, 0) &&
+        put_int_unless(e, PARAM_INITIAL_MAX_STREAMS_BIDI, p.initial_max_streams_bidi, 0) &&
+        put_int_unless(e, PARAM_INITIAL_MAX_STREAMS_UNI, p.initial_max_streams_uni, 0) &&
+        put_int_unless(e, PARAM_ACK_DELAY_EXPONENT, p.ack_delay_exponent, 3) &&
+        put_int_unless(e, PARAM_MAX_ACK_DELAY, p.max_ack_delay, 25)
+
+    if p.disable_active_migration then ok = ok && put_blob(e, PARAM_DISABLE_ACTIVE_MIGRATION, e.out[..<0])
+    if p.preferred_address is Some(a) then ok = ok && put_preferred(e, a)
+
+    ok = ok && put_int_unless(e, PARAM_ACTIVE_CONNECTION_ID_LIMIT, p.active_connection_id_limit, 2) &&
+        put_cid(e, PARAM_INITIAL_SCID, p.initial_scid) && put_cid(e, PARAM_RETRY_SCID, p.retry_scid) &&
+        put_int_unless(e, PARAM_MAX_DATAGRAM_FRAME_SIZE, p.max_datagram_frame_size, 0)
+
+    if !ok then e.pos = start
+
+    ok
+end put_params
+
+// The range rules of §18.2 that hold whichever end sent the parameters.
+private check_values(p: TransportParams) -> Result[(), TransportError]
+    val ok = p.max_udp_payload_size >= 1200 &&
+        p.initial_max_streams_bidi <= MAX_STREAM_COUNT &&
+        p.initial_max_streams_uni <= MAX_STREAM_COUNT &&
+        p.ack_delay_exponent <= 20 &&
+        p.max_ack_delay < 0x4000 &&
+        p.active_connection_id_limit >= 2
+
+    if ok then Ok(()) else Err(TransportParameterError)
+end check_values
+
+private int_value(b: []const u8) -> Result[u62, TransportError]
+    var r = reader(b)
+    val v = r.varint().ok_or(TransportParameterError)?
+
+    if !r.is_empty() then return Err(TransportParameterError)
+
+    Ok(v)
+end int_value
+
+private cid_value(b: []const u8) -> Result[Option[ConnectionId], TransportError] = Ok(Some(connection_id(b).ok_or(TransportParameterError)?))
+
+private preferred_value(b: []const u8) -> Result[PreferredAddress, TransportError]
+    var r = reader(b)
+    var a = PreferredAddress([0; 4], 0, [0; 16], 0, empty_cid(), ResetToken([0; 16]))
+    val v4 = r.bytes(4).ok_or(TransportParameterError)?
+
+    for i in 0..<4
+        a.ipv4[i] = v4[i]
+
+    a.ipv4_port = r.u16().ok_or(TransportParameterError)?
+
+    val v6 = r.bytes(16).ok_or(TransportParameterError)?
+
+    for i in 0..<16
+        a.ipv6[i] = v6[i]
+
+    a.ipv6_port = r.u16().ok_or(TransportParameterError)?
+    a.id = read_cid_with_len(&r).ok_or(TransportParameterError)?
+    a.token = reset_token(r.bytes(RESET_TOKEN_LEN).ok_or(TransportParameterError)?).unwrap()
+
+    // A server that uses zero-length connection IDs may not offer a preferred address (§18.2).
+    if a.id.is_empty() || !r.is_empty() then return Err(TransportParameterError)
+
+    Ok(a)
+end preferred_value
+
+// Reads the parameters the end `from_server` says sent. Any rule broken answers
+// TRANSPORT_PARAMETER_ERROR.
+decode_params(data: []const u8, from_server: bool) -> Result[TransportParams, TransportError]
+    var p = default_params()
+    var r = reader(data)
+    // One bit per known id below 0x40, for refusing a parameter sent twice (§7.4).
+    var seen = u64(0)
+
+    while !r.is_empty()
+        val id = r.varint().ok_or(TransportParameterError)?
+        val len = r.varint().ok_or(TransportParameterError)?
+
+        if u64(len) > u64(r.remaining()) then return Err(TransportParameterError)
+
+        val b = r.bytes(usize(len)).unwrap()
+
+        if id < 0x40
+            val bit = u64(1) << u64(id)
+
+            if seen & bit != 0 then return Err(TransportParameterError)
+
+            seen |= bit
+
+        val server_only = id == PARAM_ORIGINAL_DCID || id == PARAM_STATELESS_RESET_TOKEN || id == PARAM_PREFERRED_ADDRESS || id == PARAM_RETRY_SCID
+
+        if server_only && !from_server then return Err(TransportParameterError)
+
+        id match
+            0x00 -> p.original_dcid = cid_value(b)?
+            0x01 -> p.max_idle_timeout = int_value(b)?
+            0x02 -> p.stateless_reset_token = Some(reset_token(b).ok_or(TransportParameterError)?)
+            0x03 -> p.max_udp_payload_size = int_value(b)?
+            0x04 -> p.initial_max_data = int_value(b)?
+            0x05 -> p.initial_max_stream_data_bidi_local = int_value(b)?
+            0x06 -> p.initial_max_stream_data_bidi_remote = int_value(b)?
+            0x07 -> p.initial_max_stream_data_uni = int_value(b)?
+            0x08 -> p.initial_max_streams_bidi = int_value(b)?
+            0x09 -> p.initial_max_streams_uni = int_value(b)?
+            0x0a -> p.ack_delay_exponent = int_value(b)?
+            0x0b -> p.max_ack_delay = int_value(b)?
+            0x0c ->
+                if b.len != 0 then return Err(TransportParameterError)
+
+                p.disable_active_migration = true
+            0x0d -> p.preferred_address = Some(preferred_value(b)?)
+            0x0e -> p.active_connection_id_limit = int_value(b)?
+            0x0f -> p.initial_scid = cid_value(b)?
+            0x10 -> p.retry_scid = cid_value(b)?
+            0x20 -> p.max_datagram_frame_size = int_value(b)?
+            _ -> ()
+
+    check_values(p)?
+
+    // Both ends name their first source connection ID, and a server the ID the client first sent to
+    // (§7.3).
+    if p.initial_scid.is_none() || (from_server && p.original_dcid.is_none()) then return Err(TransportParameterError)
+
+    Ok(p)
+end decode_params

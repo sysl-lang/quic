@@ -1,0 +1,227 @@
+module sh.sysl.quic
+@tests
+
+import sysl.rand.{Rng, rng}
+
+// 10^5 seeded hostile inputs across the three decoders. None may trap; every refusal must be one of
+// the errors the decoder documents; and an input made by cutting a valid encoding short must be
+// refused with exactly the error a short input earns.
+//
+// | inputs | count |
+// |---|---|
+// | random frame bytes, decoded to the end | 30 000 |
+// | random valid frames, cut at a random point | 30 000 |
+// | random datagrams walked as coalesced packets | 15 000 |
+// | random parameter blocks, and valid ones cut short | 25 000 |
+
+// A varint value, biased to the edges of each encoded length.
+private value(g: *Rng) -> u62 =
+    g.below(8) match
+        0 -> 0
+        1 -> 63
+        2 -> 64
+        3 -> 16383
+        4 -> 16384
+        5 -> MAX_VARINT
+        6 -> u62(g.below(1u64 << 30))
+        _ -> u62(g.below(64))
+
+// Random bytes whose first byte is a frame type, known or not, most of the time.
+private fill(g: *Rng, b: []u8) -> usize
+    val n = usize(g.below(u64(b.len) + 1))
+
+    for i in 0..<n
+        b[i] = u8(g.below(256))
+
+    if n > 0 && g.below(4) != 0 then b[0] = u8(g.below(0x33))
+
+    n
+end fill
+
+@test
+random_frame_bytes_never_trap_and_are_refused_with_frame_errors()
+    var g = rng(0x51c, 1)
+    var store = [u8(0); 48]
+    var out = [u8(0); 128]
+    var frames = 0
+
+    for i in 0..<30000
+        val n = fill(&g, store)
+        var r = reader(store[..<n])
+
+        while !r.is_empty()
+            val before = r.pos
+            val f = decode_frame(&r)
+
+            if f is Err(e)
+                assert(e == FrameEncodingError || e == ProtocolViolation || e == CryptoBufferExceeded, s"input $i: $e")
+                assert_eq(r.pos, before)
+                break
+
+            assert(r.pos > before)
+            frames += 1
+
+            // What decoded, written again, decodes to itself.
+            val frame = f.unwrap()
+            var w = encoder(out)
+
+            assert(frame.put(&w), s"input $i: $frame")
+
+            var back = reader(w.written())
+
+            assert_eq(decode_frame(&back), Ok(frame), s"input $i")
+
+    assert(frames > 5000, s"only $frames frames decoded")
+end random_frame_bytes_never_trap_and_are_refused_with_frame_errors
+
+// A frame of a random type with random values, every one inside the rules.
+private random_frame(g: *Rng) -> Frame
+    val data = "some stream data, long enough to cut anywhere".bytes
+    val d = data[..<usize(g.below(u64(data.len) + 1))]
+
+    g.below(22) match
+        0 -> Ping
+        1 ->
+            val largest = value(g)
+            val first = u62(g.below(u64(largest) + 1))
+
+            Ack(AckFrame(largest, value(g), first, 0, "".bytes, if g.boolean() then Some(EcnCounts(value(g), value(g), value(g))) else None))
+        2 -> ResetStream(value(g), value(g), value(g))
+        3 -> StopSending(value(g), value(g))
+        4 -> Crypto(u62(g.below(1u64 << 40)), d)
+        5 -> NewToken(data[..<1 + usize(g.below(u64(data.len)))])
+        6 -> Stream(value(g), u62(g.below(1u64 << 40)), d, g.boolean())
+        7 -> MaxData(value(g))
+        8 -> MaxStreamData(value(g), value(g))
+        9 -> MaxStreams(g.boolean(), u62(g.below(u64(MAX_STREAM_COUNT))))
+        10 -> DataBlocked(value(g))
+        11 -> StreamDataBlocked(value(g), value(g))
+        12 -> StreamsBlocked(g.boolean(), u62(g.below(u64(MAX_STREAM_COUNT))))
+        13 ->
+            val seq = value(g)
+            var id = [u8(0); 20]
+
+            for i in 0..<20
+                id[i] = u8(g.below(256))
+
+            NewConnectionId(seq, u62(g.below(u64(seq) + 1)), connection_id(id[..<1 + usize(g.below(20))]).unwrap(), token_of(u8(g.below(256))))
+        14 -> RetireConnectionId(value(g))
+        15 -> PathChallenge([u8(g.below(256)); 8])
+        16 -> PathResponse([u8(g.below(256)); 8])
+        17 -> ConnectionClose(value(g), value(g), d)
+        18 -> ApplicationClose(value(g), d)
+        19 -> HandshakeDone
+        _ -> Datagram(d)
+end random_frame
+
+@test
+valid_frames_cut_short_are_frame_encoding_errors()
+    var g = rng(0xc07, 2)
+    var store = [u8(0); 128]
+
+    for i in 0..<30000
+        val f = random_frame(&g)
+        var e = encoder(store)
+
+        assert(f.put(&e), s"$f")
+
+        val cut = usize(g.below(u64(e.pos)))
+        var r = reader(store[..<cut])
+
+        assert_eq(decode_frame(&r), Err(FrameEncodingError), s"$f cut at $cut of ${e.pos}")
+        assert_eq(r.pos, 0)
+
+        var whole = reader(e.written())
+
+        assert_eq(decode_frame(&whole), Ok(f))
+end valid_frames_cut_short_are_frame_encoding_errors
+
+@test
+random_datagrams_never_trap_as_packets()
+    var g = rng(0xda7a, 3)
+    var store = [u8(0); 96]
+    var long = 0
+
+    for i in 0..<15000
+        val n = usize(g.below(97))
+
+        for k in 0..<n
+            store[k] = u8(g.below(256))
+
+        // Mostly version 1 Handshake headers whose Length stays inside the datagram, so the walk
+        // gets past them to whatever follows.
+        if n > 16 && g.below(3) != 0
+            val d = usize(store[5] & 0x07)
+            val room = n - 8 - d
+
+            store[0] = 0xe0 | store[0] & 0x0f
+            store[1] = 0
+            store[2] = 0
+            store[3] = 0
+            store[4] = 1
+            store[5] = u8(d)
+            store[6 + d] = 0
+            store[7 + d] = u8(g.below(u64(if room < 64 then room else 64)))
+
+        var ps = packets(store[..<n], usize(g.below(21)))
+        var at = usize(0)
+
+        loop
+            val item = ps.next()
+
+            if item.is_none() then break
+
+            item.unwrap() match
+                Ok(h) ->
+                    assert(h.start == at && h.start < h.pn_offset && h.pn_offset <= h.end && h.end <= n, s"input $i: $h")
+
+                    if h.kind != OneRtt then long += 1
+
+                    at = h.end
+                Err(_) -> assert(ps.next().is_none())
+
+    assert(long > 1000, s"only $long long headers parsed")
+end random_datagrams_never_trap_as_packets
+
+@test
+random_and_cut_parameters_are_transport_parameter_errors()
+    var g = rng(0x9a2a, 4)
+    var store = [u8(0); 64]
+    var accepted = 0
+
+    for i in 0..<15000
+        val n = usize(g.below(65))
+
+        for k in 0..<n
+            store[k] = u8(g.below(256))
+
+        // Mostly a known id with a believable length.
+        if n > 2 && g.boolean()
+            store[0] = u8(g.below(0x21))
+            store[1] = u8(g.below(u64(n - 1)))
+
+        decode_params(store[..<n], g.boolean()) match
+            Ok(_) -> accepted += 1
+            Err(e) -> assert_eq(e, TransportParameterError, s"input $i")
+
+    var big = [u8(0); 256]
+
+    for i in 0..<10000
+        val from_server = g.boolean()
+        var p = if from_server then server_params() else client_params()
+
+        p.initial_max_data = value(&g)
+        p.max_idle_timeout = value(&g)
+
+        var e = encoder(big)
+
+        assert(put_params(&e, p, from_server))
+        assert_eq(decode_params(e.written(), from_server), Ok(p))
+
+        // A cut inside any parameter is refused; one between them may only lose a required one.
+        val cut = usize(g.below(u64(e.pos)))
+
+        decode_params(big[..<cut], from_server) match
+            Ok(q) -> assert(q.initial_scid.is_some(), s"cut $cut")
+            Err(err) -> assert_eq(err, TransportParameterError)
+end random_and_cut_parameters_are_transport_parameter_errors

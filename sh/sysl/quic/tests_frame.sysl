@@ -1,0 +1,394 @@
+module sh.sysl.quic
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Frames: every type round-trips at its boundary values, writes nothing where there is no room, and
+// every strict prefix of one is refused with FRAME_ENCODING_ERROR; each rule a frame's bytes can
+// break is refused with the error the RFC names.
+
+private cid_of(n: usize) -> ConnectionId
+    var b = [u8(0); 20]
+
+    for i in 0..<n
+        b[i] = u8(0xa0 + i)
+
+    connection_id(b[..<n]).unwrap()
+end cid_of
+
+token_of(fill: u8) -> ResetToken = reset_token([fill; 16]).unwrap()
+
+// One frame of every type, each at its smallest and its largest values.
+boundary_frames() -> Buf[Frame]
+    val max = MAX_VARINT
+    var fs: Buf[Frame] = buf()
+
+    fs.push(Padding(1))
+    fs.push(Padding(7))
+    fs.push(Ping)
+    fs.push(Ack(AckFrame(0, 0, 0, 0, "".bytes, None)))
+    fs.push(Ack(AckFrame(max, max, max, 0, "".bytes, Some(EcnCounts(max, max, max)))))
+    fs.push(Ack(AckFrame(max, 0, 0, 0, "".bytes, Some(EcnCounts(0, 0, 0)))))
+    // '0' is the one-byte varint 48: a gap of 48 and a range of 48 below the first.
+    fs.push(Ack(AckFrame(max, 0, 0, 2, "0000".bytes, None)))
+    fs.push(ResetStream(0, 0, 0))
+    fs.push(ResetStream(max, max, max))
+    fs.push(StopSending(0, 0))
+    fs.push(StopSending(max, max))
+    fs.push(Crypto(0, "".bytes))
+    fs.push(Crypto(max - 5, "hello".bytes))
+    fs.push(NewToken("t".bytes))
+    fs.push(NewToken("a token of some length, as a server would mint one".bytes))
+    fs.push(Stream(0, 0, "".bytes, false))
+    fs.push(Stream(0, 0, "".bytes, true))
+    fs.push(Stream(4, 1, "x".bytes, false))
+    fs.push(Stream(max, max - 5, "hello".bytes, true))
+    fs.push(MaxData(0))
+    fs.push(MaxData(max))
+    fs.push(MaxStreamData(0, 0))
+    fs.push(MaxStreamData(max, max))
+    fs.push(MaxStreams(true, 0))
+    fs.push(MaxStreams(false, MAX_STREAM_COUNT))
+    fs.push(DataBlocked(0))
+    fs.push(DataBlocked(max))
+    fs.push(StreamDataBlocked(0, 0))
+    fs.push(StreamDataBlocked(max, max))
+    fs.push(StreamsBlocked(true, MAX_STREAM_COUNT))
+    fs.push(StreamsBlocked(false, 0))
+    fs.push(NewConnectionId(0, 0, cid_of(1), token_of(0)))
+    fs.push(NewConnectionId(max, max, cid_of(20), token_of(0xff)))
+    fs.push(RetireConnectionId(0))
+    fs.push(RetireConnectionId(max))
+    fs.push(PathChallenge([u8(0); 8]))
+    fs.push(PathResponse([u8(0xff); 8]))
+    fs.push(ConnectionClose(0, 0, "".bytes))
+    fs.push(ConnectionClose(max, max, "a reason".bytes))
+    fs.push(ApplicationClose(0, "".bytes))
+    fs.push(ApplicationClose(max, "bye".bytes))
+    fs.push(HandshakeDone)
+    fs.push(Datagram("".bytes))
+    fs.push(Datagram("payload".bytes))
+    fs
+end boundary_frames
+
+// `f` decoded from the reader, which must then be empty.
+private decodes_to(bytes: []const u8, f: Frame)
+    var r = reader(bytes)
+
+    assert_eq(decode_frame(&r), Ok(f))
+    assert(r.is_empty(), s"$f left ${r.remaining()} bytes")
+end decodes_to
+
+private refused(bytes: []const u8, want: TransportError)
+    var r = reader(bytes)
+
+    assert_eq(decode_frame(&r), Err(want))
+    assert_eq(r.pos, 0)
+end refused
+
+@test
+every_frame_type_round_trips_at_its_boundary_values()
+    var types = [false; 0x40]
+
+    for f in boundary_frames()
+        var store = [u8(0); 128]
+        var e = encoder(store)
+
+        assert(f.put(&e), s"$f")
+        types[usize(f.frame_type())] = true
+        decodes_to(e.written(), f)
+
+    // Every type RFC 9000 §19 and RFC 9221 define, with the STREAM bits this list reaches.
+    for t in [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0b, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x31]
+        assert(types[t], s"type $t")
+end every_frame_type_round_trips_at_its_boundary_values
+
+@test
+a_frame_with_no_room_writes_nothing()
+    for f in boundary_frames()
+        var store = [u8(0); 128]
+        var e = encoder(store)
+
+        assert(f.put(&e))
+
+        val n = e.pos
+
+        for k in 0..<n
+            var short = encoder(store[..<k])
+
+            assert(!f.put(&short), s"$f in $k of $n bytes")
+            assert_eq(short.pos, 0)
+end a_frame_with_no_room_writes_nothing
+
+@test
+every_strict_prefix_of_a_frame_is_a_frame_encoding_error()
+    for f in boundary_frames()
+        if f is Padding(_) then continue
+
+        var store = [u8(0); 128]
+        var e = encoder(store)
+
+        assert(f.put(&e))
+
+        for k in 0..<e.pos
+            refused(store[..<k], FrameEncodingError)
+end every_strict_prefix_of_a_frame_is_a_frame_encoding_error
+
+@test
+stream_and_datagram_frames_without_a_length_run_to_the_end()
+    var store = [u8(0); 32]
+    var e = encoder(store)
+
+    assert(put_stream(&e, 9, 0, "abc".bytes, true, true))
+    assert_eq(store[0], 0x09, "no OFF bit at offset 0, no LEN bit, FIN")
+    decodes_to(e.written(), Stream(9, 0, "abc".bytes, true))
+
+    e = encoder(store)
+    assert(put_stream(&e, 9, 70, "abc".bytes, false, true))
+    assert_eq(store[0], 0x0c)
+    decodes_to(e.written(), Stream(9, 70, "abc".bytes, false))
+
+    e = encoder(store)
+    assert(put_datagram(&e, "xyz".bytes, true))
+    assert_eq(store[0], 0x30)
+    decodes_to(e.written(), Datagram("xyz".bytes))
+
+    // Type 0x08 with nothing after the stream ID is an empty frame, not a short one.
+    decodes_to([u8(0x08), 0x01], Stream(1, 0, "".bytes, false))
+    decodes_to([u8(0x30)], Datagram("".bytes))
+    // 0x0f is the last STREAM type: OFF, LEN and FIN.
+    decodes_to([u8(0x0f), 0x01, 0x02, 0x01, 0x61], Stream(1, 2, "a".bytes, true))
+end stream_and_datagram_frames_without_a_length_run_to_the_end
+
+@test
+decoded_data_is_a_view_of_the_input()
+    var store = [u8(0x0a), 0x01, 0x03, 0x61, 0x62, 0x63]
+    var r = reader(store)
+    val f = decode_frame(&r)
+
+    assert(f is Ok(Stream(1, 0, _, false)))
+
+    if f is Ok(Stream(_, _, data, _))
+        assert(data == "abc".bytes)
+        // Writing the datagram changes what the frame reads: nothing was copied.
+        store[4] = 0x7a
+        assert(data == "azc".bytes)
+end decoded_data_is_a_view_of_the_input
+
+@test
+padding_runs_collapse_into_one_frame()
+    var store = [u8(0); 10]
+
+    store[6] = 0x01
+
+    var r = reader(store)
+
+    assert_eq(decode_frame(&r), Ok(Padding(6)))
+    assert_eq(decode_frame(&r), Ok(Ping))
+    assert_eq(decode_frame(&r), Ok(Padding(3)))
+    assert(r.is_empty())
+end padding_runs_collapse_into_one_frame
+
+@test
+unknown_and_overlong_frame_types_are_refused()
+    // 0x1f, 0x20 and 0x2f lie between the known types; 0x40 is a known length's first unknown.
+    refused([u8(0x1f)], FrameEncodingError)
+    refused([u8(0x20)], FrameEncodingError)
+    refused([u8(0x2f)], FrameEncodingError)
+    refused([u8(0x32)], FrameEncodingError)
+    refused([u8(0x40), 0x40], FrameEncodingError)
+    refused([u8(0x80), 0x01, 0, 0], FrameEncodingError)
+    // A known type written longer than it needs (§12.4).
+    refused([u8(0x40), 0x01], ProtocolViolation)
+    refused([u8(0x80), 0, 0, 0x1e], ProtocolViolation)
+    refused([u8(0xc0), 0, 0, 0, 0, 0, 0, 0x08, 0x00], ProtocolViolation)
+    refused([], FrameEncodingError)
+end unknown_and_overlong_frame_types_are_refused
+
+@test
+ack_ranges_below_zero_are_refused_and_reaching_zero_is_not()
+    // largest 5, first range 6: below 0.
+    refused([u8(0x02), 5, 0, 0, 6], FrameEncodingError)
+    decodes_to([u8(0x02), 5, 0, 0, 5], Ack(AckFrame(5, 0, 5, 0, "".bytes, None)))
+
+    // largest 10, first range 2 (8..10), then a gap of 6 puts the next high at 0, and a range of 0.
+    val pairs = [u8(6), 0]
+
+    decodes_to([u8(0x02), 10, 0, 1, 2, 6, 0], Ack(AckFrame(10, 0, 2, 1, pairs, None)))
+    // A gap of 7 puts it at -1.
+    refused([u8(0x02), 10, 0, 1, 2, 7, 0], FrameEncodingError)
+    // A gap of 5 puts the high at 1 and a range of 2 its low at -1.
+    refused([u8(0x02), 10, 0, 1, 2, 5, 2], FrameEncodingError)
+    // A range count larger than the input holds.
+    refused([u8(0x02), 10, 0, 0x3f, 2, 0, 0], FrameEncodingError)
+end ack_ranges_below_zero_are_refused_and_reaching_zero_is_not
+
+@test
+ack_ranges_are_walked_highest_first()
+    var r = reader([u8(0x03), 0x40, 100, 3, 2, 4, 0, 10, 1, 5, 1, 2, 3])
+    val f = decode_frame(&r)
+
+    assert(r.is_empty())
+
+    if f is Ok(Ack(a))
+        var it = a.ranges()
+
+        assert_eq(it.next(), Some(Range(96, 100)))
+        // 96 - 0 - 2 = 94, less 10.
+        assert_eq(it.next(), Some(Range(84, 94)))
+        // 84 - 1 - 2 = 81, less 5.
+        assert_eq(it.next(), Some(Range(76, 81)))
+        assert_eq(it.next(), None)
+        assert_eq(a.smallest(), 76)
+        assert_eq(a.ecn, Some(EcnCounts(1, 2, 3)))
+    else
+        assert(false, s"$f")
+end ack_ranges_are_walked_highest_first
+
+@test
+an_ack_is_written_from_a_range_set()
+    var set = range_set(16)
+
+    set.insert(0, 2)
+    set.insert(10, 10)
+    set.insert(20, 25)
+    set.insert(MAX_VARINT - 3, MAX_VARINT)
+
+    var store = [u8(0); 64]
+    var e = encoder(store)
+
+    assert(put_ack(&e, set, 7, Some(EcnCounts(1, 0, 0))))
+
+    var r = reader(e.written())
+    val f = decode_frame(&r)
+
+    if f is Ok(Ack(a))
+        assert_eq(a.largest, MAX_VARINT)
+        assert_eq(a.delay, 7)
+        assert_eq(a.range_count, 3)
+
+        var it = a.ranges()
+
+        for i in 0..<4
+            assert_eq(it.next(), Some(set.at(3 - i)))
+
+        assert_eq(it.next(), None)
+    else
+        assert(false, s"$f")
+
+    // With room for the highest range and one more, the lowest two are left out.
+    var room: usize = 0
+
+    for k in 1..64
+        var probe = encoder(store[..<k])
+
+        if put_ack(&probe, set, 7, None)
+            room = k
+            break
+
+    assert(room > 0)
+
+    var full = encoder(store)
+
+    put_ack(&full, set, 7, None)
+
+    for k in room..<full.pos
+        var part = encoder(store[..<k])
+
+        assert(put_ack(&part, set, 7, None))
+
+        var q = reader(part.written())
+
+        if decode_frame(&q) is Ok(Ack(a))
+            assert(a.range_count < 3, s"$k bytes")
+            assert_eq(a.largest, MAX_VARINT)
+
+    var none = encoder(store)
+
+    assert(!put_ack(&none, range_set(4), 0, None), "an empty set")
+    assert_eq(none.pos, 0)
+end an_ack_is_written_from_a_range_set
+
+@test
+frames_breaking_a_value_rule_are_refused()
+    // A stream count over 2^60 (§19.11, §19.14).
+    refused([u8(0x12), 0xd0, 0, 0, 0, 0, 0, 0, 1], FrameEncodingError)
+    refused([u8(0x17), 0xd0, 0, 0, 0, 0, 0, 0, 1], FrameEncodingError)
+    decodes_to([u8(0x13), 0xd0, 0, 0, 0, 0, 0, 0, 0], MaxStreams(false, MAX_STREAM_COUNT))
+    // An empty NEW_TOKEN (§19.7).
+    refused([u8(0x07), 0], FrameEncodingError)
+    // A connection ID of 0 or 21 bytes, and Retire Prior To above the sequence number (§19.15).
+    refused([u8(0x18), 0, 0, 0], FrameEncodingError)
+
+    var ncid = [u8(0); 40]
+
+    ncid[0] = 0x18
+    ncid[3] = 21
+    refused(ncid[..], FrameEncodingError)
+    ncid[1] = 1
+    ncid[2] = 2
+    ncid[3] = 1
+    refused(ncid[..<21], FrameEncodingError)
+    ncid[2] = 1
+    decodes_to(ncid[..<21], NewConnectionId(1, 1, connection_id([u8(0)]).unwrap(), token_of(0)))
+
+    // A stream's end past 2^62 - 1: FRAME_ENCODING_ERROR; a CRYPTO stream's: CRYPTO_BUFFER_EXCEEDED.
+    refused([u8(0x0e), 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 2, 0x61, 0x62], FrameEncodingError)
+    decodes_to([u8(0x0e), 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1, 0x61], Stream(0, MAX_VARINT - 1, "a".bytes, false))
+    refused([u8(0x06), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 2, 0x61, 0x62], CryptoBufferExceeded)
+    decodes_to([u8(0x06), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1, 0x61], Crypto(MAX_VARINT - 1, "a".bytes))
+end frames_breaking_a_value_rule_are_refused
+
+@test
+put_refuses_what_decode_would()
+    val max = MAX_VARINT
+    val refusals = [
+        NewToken("".bytes),
+        NewConnectionId(1, 1, empty_cid(), token_of(0)),
+        NewConnectionId(1, 2, cid_of(4), token_of(0)),
+        MaxStreams(true, MAX_STREAM_COUNT + 1),
+        StreamsBlocked(false, MAX_STREAM_COUNT + 1),
+        Stream(0, max - 2, "abc".bytes, false),
+        Crypto(max, "a".bytes)]
+
+    for f in refusals
+        var store = [u8(0); 64]
+        var e = encoder(store)
+
+        assert(!f.put(&e), s"$f")
+        assert_eq(e.pos, 0)
+
+    var store = [u8(0); 16]
+    var e = encoder(store)
+
+    assert(!put_stream(&e, 0, max, "a".bytes, false, true))
+    assert(put_stream(&e, 0, max, "".bytes, true, true), "an empty FIN at the last offset is fine")
+end put_refuses_what_decode_would
+
+@test
+transport_errors_have_their_rfc_codes()
+    assert_eq(FrameEncodingError.code(), 0x07)
+    assert_eq(TransportParameterError.code(), 0x08)
+    assert_eq(NoViablePath.code(), 0x10)
+    assert_eq(Crypto(0x2a).code(), 0x012a)
+
+    for c in 0..0x10
+        assert_eq(transport_error(c).unwrap().code(), c)
+
+    for c in 0x0100..0x01ff
+        assert_eq(transport_error(c).unwrap().code(), c)
+
+    assert_eq(transport_error(0x11), None)
+    assert_eq(transport_error(0xff), None)
+    assert_eq(transport_error(0x0200), None)
+end transport_errors_have_their_rfc_codes
+
+@test
+which_frames_elicit_an_ack()
+    assert(Ping.is_ack_eliciting())
+    assert(Stream(0, 0, "".bytes, true).is_ack_eliciting())
+    assert(!Padding(3).is_ack_eliciting())
+    assert(!Ack(AckFrame(0, 0, 0, 0, "".bytes, None)).is_ack_eliciting())
+    assert(!ConnectionClose(0, 0, "".bytes).is_ack_eliciting())
+    assert(!ApplicationClose(0, "".bytes).is_ack_eliciting())
+end which_frames_elicit_an_ack

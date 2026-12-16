@@ -1,0 +1,263 @@
+module sh.sysl.quic
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Transport parameters: every field round-trips from either end, and every rule of RFC 9000 §18 and
+// §7.3–7.4 is refused with TRANSPORT_PARAMETER_ERROR — ranges at both sides of their boundary,
+// duplicates, server-only parameters from a client, missing required ones, malformed values.
+
+private id_of(b: u8) -> ConnectionId = connection_id([b, b, b, b]).unwrap()
+
+// A server's parameters with every field away from its default.
+server_params() -> TransportParams =
+    TransportParams(
+        original_dcid = Some(id_of(1)),
+        max_idle_timeout = 30_000,
+        stateless_reset_token = Some(reset_token([u8(7); 16]).unwrap()),
+        max_udp_payload_size = 1472,
+        initial_max_data = MAX_VARINT,
+        initial_max_stream_data_bidi_local = 1,
+        initial_max_stream_data_bidi_remote = 0x4000,
+        initial_max_stream_data_uni = 0x40000000,
+        initial_max_streams_bidi = MAX_STREAM_COUNT,
+        initial_max_streams_uni = 100,
+        ack_delay_exponent = 20,
+        max_ack_delay = 0x3fff,
+        disable_active_migration = true,
+        preferred_address = Some(PreferredAddress([u8(192), 0, 2, 1], 443, [u8(0x20); 16], 8443, id_of(5), reset_token([u8(9); 16]).unwrap())),
+        active_connection_id_limit = 8,
+        initial_scid = Some(id_of(2)),
+        retry_scid = Some(empty_cid()),
+        max_datagram_frame_size = 65535)
+
+// A client's parameters, with its initial source connection ID written last.
+client_params() -> TransportParams
+    var p = default_params()
+
+    p.initial_max_data = 1000
+    p.initial_max_streams_bidi = 3
+    p.initial_scid = Some(empty_cid())
+    p
+end client_params
+
+private encode(p: TransportParams, from_server: bool) -> Buf[u8]
+    var store = [u8(0); 256]
+    var e = encoder(store)
+
+    assert(put_params(&e, p, from_server), s"$p")
+
+    var out: Buf[u8] = buf()
+
+    out.extend(e.written())
+    out
+end encode
+
+// `extra` appended to a valid client's parameters.
+private client_with(extra: []const u8) -> Result[TransportParams, TransportError]
+    var b = encode(client_params(), false)
+
+    b.extend(extra)
+    decode_params(b.view(), false)
+end client_with
+
+@test
+parameters_round_trip_from_either_end()
+    val s = server_params()
+
+    assert_eq(decode_params(encode(s, true).view(), true), Ok(s))
+
+    val c = client_params()
+
+    assert_eq(decode_params(encode(c, false).view(), false), Ok(c))
+
+    // Only what differs from the defaults is sent.
+    var d = default_params()
+
+    d.initial_scid = Some(id_of(3))
+    assert_eq(encode(d, false).len(), 2 + 4)
+end parameters_round_trip_from_either_end
+
+@test
+server_only_parameters_from_a_client_are_refused()
+    var p = client_params()
+
+    p.original_dcid = Some(id_of(1))
+
+    var store = [u8(0); 64]
+    var e = encoder(store)
+
+    assert(!put_params(&e, p, false))
+    assert_eq(e.pos, 0)
+
+    // Each server-only id, sent by a client.
+    assert_eq(client_with([u8(0x00), 1, 9]), Err(TransportParameterError))
+    assert_eq(client_with([u8(0x02), 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), Err(TransportParameterError))
+    assert_eq(client_with([u8(0x10), 0]), Err(TransportParameterError))
+
+    val server = encode(server_params(), true)
+
+    assert_eq(decode_params(server.view(), false), Err(TransportParameterError))
+end server_only_parameters_from_a_client_are_refused
+
+@test
+a_parameter_sent_twice_is_refused()
+    // Every integer id a client may send, an empty flag, and a connection ID, each repeated. 0x04
+    // and 0x08 are in the base already, so once is already twice.
+    for id in 0x01..0x0b
+        if id == 0x02 || id == 0x04 || id == 0x08 then continue
+
+        val v: u8 = if id == 0x03 then 0x44 else 2
+
+        // 0x03 needs at least 1200: the two-byte varint 0x44b0.
+        val one = if id == 0x03 then [u8(id), 2, 0x44, 0xb0] else [u8(id), 1, v, 0]
+        val n = if id == 0x03 then 4 else 3
+
+        assert(client_with(one[..<n]).is_ok(), s"id $id once")
+
+        var twice: Buf[u8] = buf()
+
+        twice.extend(one[..<n])
+        twice.extend(one[..<n])
+        assert_eq(client_with(twice.view()), Err(TransportParameterError), s"id $id twice")
+
+    assert_eq(client_with([u8(0x04), 1, 2]), Err(TransportParameterError))
+    assert_eq(client_with([u8(0x08), 1, 2]), Err(TransportParameterError))
+    assert(client_with([u8(0x0c), 0]).is_ok())
+    assert_eq(client_with([u8(0x0c), 0, 0x0c, 0]), Err(TransportParameterError))
+    assert_eq(client_with([u8(0x0f), 0]), Err(TransportParameterError), "initial_scid is already in the base")
+    assert_eq(client_with([u8(0x20), 1, 9, 0x20, 1, 9]), Err(TransportParameterError))
+end a_parameter_sent_twice_is_refused
+
+@test
+values_are_checked_at_both_sides_of_their_bounds()
+    // max_udp_payload_size: 1200 and above.
+    assert(client_with([u8(0x03), 2, 0x44, 0xb0]).is_ok())
+    assert_eq(client_with([u8(0x03), 2, 0x44, 0xaf]), Err(TransportParameterError))
+    // ack_delay_exponent: 20 and below.
+    assert(client_with([u8(0x0a), 1, 20]).is_ok())
+    assert_eq(client_with([u8(0x0a), 1, 21]), Err(TransportParameterError))
+    // max_ack_delay: below 2^14.
+    assert(client_with([u8(0x0b), 2, 0x7f, 0xff]).is_ok())
+    assert_eq(client_with([u8(0x0b), 4, 0x80, 0, 0x40, 0]), Err(TransportParameterError))
+    // active_connection_id_limit: 2 and above.
+    assert(client_with([u8(0x0e), 1, 2]).is_ok())
+    assert_eq(client_with([u8(0x0e), 1, 1]), Err(TransportParameterError))
+    assert_eq(client_with([u8(0x0e), 1, 0]), Err(TransportParameterError))
+    // initial_max_streams_*: 2^60 and below.
+    // (The base client sends 0x08 itself, so the bidirectional bound is checked from a bare block.)
+    assert(client_with([u8(0x09), 8, 0xd0, 0, 0, 0, 0, 0, 0, 0]).is_ok())
+    assert_eq(client_with([u8(0x09), 8, 0xd0, 0, 0, 0, 0, 0, 0, 1]), Err(TransportParameterError))
+    assert(decode_params([u8(0x0f), 0, 0x08, 8, 0xd0, 0, 0, 0, 0, 0, 0, 0], false).is_ok())
+    assert_eq(decode_params([u8(0x0f), 0, 0x08, 8, 0xd0, 0, 0, 0, 0, 0, 0, 1], false), Err(TransportParameterError))
+
+    // put_params refuses the same values.
+    var p = client_params()
+
+    p.ack_delay_exponent = 21
+
+    var store = [u8(0); 64]
+    var e = encoder(store)
+
+    assert(!put_params(&e, p, false))
+    p = client_params()
+    p.max_udp_payload_size = 1199
+    assert(!put_params(&e, p, false))
+    assert_eq(e.pos, 0)
+end values_are_checked_at_both_sides_of_their_bounds
+
+@test
+malformed_values_are_refused()
+    // An integer whose length disagrees with its varint, either way.
+    assert_eq(client_with([u8(0x04), 2, 5, 0]), Err(TransportParameterError))
+    assert_eq(client_with([u8(0x04), 1, 0x40]), Err(TransportParameterError))
+    assert_eq(client_with([u8(0x04), 0]), Err(TransportParameterError))
+    // A flag with a value.
+    assert_eq(client_with([u8(0x0c), 1, 0]), Err(TransportParameterError))
+    // A connection ID of 21 bytes.
+    var long = [u8(0); 23]
+
+    long[0] = 0x0f
+    long[1] = 21
+
+    var only: Buf[u8] = buf()
+
+    only.extend(long)
+    assert_eq(decode_params(only.view(), false), Err(TransportParameterError))
+
+    // A reset token that is not 16 bytes.
+    var s = encode(server_params(), true)
+
+    s.extend([u8(0x02), 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert_eq(decode_params(s.view(), true), Err(TransportParameterError))
+end malformed_values_are_refused
+
+@test
+a_preferred_address_is_checked()
+    var base = server_params()
+
+    base.preferred_address = None
+
+    val ok = encode(server_params(), true)
+
+    assert(decode_params(ok.view(), true).is_ok())
+
+    // 4 + 2 + 16 + 2, a zero-length connection ID, and a token: refused (§18.2).
+    var zero = encode(base, true)
+
+    zero.extend([u8(0x0d), 41])
+    zero.extend([u8(0); 41])
+    assert_eq(decode_params(zero.view(), true), Err(TransportParameterError))
+
+    // A one-byte ID with one byte too few, and one too many.
+    for len in [u8(41), 43]
+        var b = encode(base, true)
+        var body = [u8(0); 43]
+
+        body[24] = 1
+        b.extend([u8(0x0d), len])
+        b.extend(body[..<usize(len)])
+        assert_eq(decode_params(b.view(), true), Err(TransportParameterError), s"length $len")
+
+    var right = encode(base, true)
+    var body = [u8(0); 42]
+
+    body[24] = 1
+    body[25] = 0xcc
+    right.extend([u8(0x0d), 42])
+    right.extend(body)
+    assert(decode_params(right.view(), true).is_ok())
+end a_preferred_address_is_checked
+
+@test
+required_parameters_must_be_present()
+    // A client with no initial_source_connection_id.
+    var p = client_params()
+
+    p.initial_scid = None
+    assert_eq(decode_params(encode(p, false).view(), false), Err(TransportParameterError))
+    assert_eq(decode_params([], false), Err(TransportParameterError))
+
+    // A server with no original_destination_connection_id.
+    var s = server_params()
+
+    s.original_dcid = None
+    assert_eq(decode_params(encode(s, true).view(), true), Err(TransportParameterError))
+end required_parameters_must_be_present
+
+@test
+unknown_parameters_are_skipped_even_twice()
+    // A greased id (31 * 3 + 27 = 120, the two-byte varint 0x4078) and a large private one, each
+    // twice: unknown ids are not tracked.
+    val extra = [u8(0x40), 0x78, 2, 0xab, 0xcd, 0x40, 0x78, 0, 0x80, 0x01, 0, 0, 1, 0xff, 0x80, 0x01, 0, 0, 0]
+
+    assert_eq(client_with(extra), Ok(client_params()))
+end unknown_parameters_are_skipped_even_twice
+
+@test
+every_strict_prefix_is_refused()
+    val c = encode(client_params(), false)
+
+    for k in 0..<c.len()
+        assert_eq(decode_params(c.view()[..<k], false), Err(TransportParameterError), s"cut $k")
+end every_strict_prefix_is_refused

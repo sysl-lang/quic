@@ -509,7 +509,9 @@ Only `crypto`, `tls` and `token` import `sh.sysl.openssl`. Nothing outside `bin/
   on short input).
 - **`Frame`** is a payload enum whose STREAM, CRYPTO, DATAGRAM and reason fields are `[]const u8` views
   into the datagram. A frame lives only within `Endpoint.receive`, and data that must outlast it is
-  copied into a stream's buffer. Item Q2 probes a view inside an enum payload before relying on it.
+  copied into a stream's buffer. `decoded_data_is_a_view_of_the_input` (`tests_frame`) pins that the
+  payload views the datagram, and decoding allocates nothing per frame (`SYSL_COUNT_BYTES` is flat
+  from one decode to 10⁵).
 - **`Encoder`** is a `[]u8` with a position and a limit. (Not `Writer`, which is the prelude's
   formatting sink and would be hidden from every `impl Display` in the module.) Packet assembly reserves the header,
   `max(pn_len, 4)` packet-number bytes and the 16-byte tag, and fills frames up to the limit. The

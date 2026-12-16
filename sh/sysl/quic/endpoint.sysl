@@ -97,6 +97,8 @@ struct Endpoint
     private[quic] resets_in_window: u32
     // Datagrams dropped: malformed, unroutable, or refused.
     private[quic] dropped: u64
+    // Connection deadlines acted on: one for each connection due at each `timeout`.
+    private[quic] fired: u64
     // Where a datagram is decrypted in place, so the caller's bytes are left as they were.
     private[quic] scratch: Buf[u8]
 
@@ -213,7 +215,10 @@ struct Endpoint
         end loop
 
         for s in due.view()
-            if self.slots[usize(s)] is Some(slot) then slot.conn.timeout(now)
+            if self.slots[usize(s)] is Some(slot)
+                slot.conn.timeout(now)
+                self.fired += 1
+
 
             self.rearm(usize(s))
 
@@ -686,7 +691,7 @@ end Endpoint
 // An endpoint serving one socket with `config`: a client's when its TLS context is a client's, a
 // server's otherwise.
 endpoint(config: &sync Config) -> &Endpoint
-    val made: &Endpoint = Endpoint(config, buf(), buf(), buf(), Heap(buf()), buf(), map(), buf(), buf(), 0, None, 0, 0, 0, buf())
+    val made: &Endpoint = Endpoint(config, buf(), buf(), buf(), Heap(buf()), buf(), map(), buf(), buf(), 0, None, 0, 0, 0, 0, buf())
 
     made
 end endpoint

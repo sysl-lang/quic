@@ -1364,6 +1364,28 @@ the_endpoint_deadline_is_always_the_soonest_of_its_connections()
     assert(n.client.deadline().is_none(), "nothing is pending")
 end the_endpoint_deadline_is_always_the_soonest_of_its_connections
 
+@test
+a_due_connection_is_timed_out_once_whatever_else_the_heap_holds()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+    val a = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    drain(n.client, 0)
+
+    val at = n.client.armed[0].unwrap()
+    val generation = n.client.generations[0]
+
+    assert(a.deadline() == Some(at), "the heap holds the connection's deadline")
+
+    // A second entry for the same deadline, one for a deadline the connection no longer has, and
+    // one left by an earlier connection in the same slot.
+    n.client.timers.push(Timer(at, 0, generation))
+    n.client.timers.push(Timer(at - 1, 0, generation))
+    n.client.timers.push(Timer(at, 0, generation +% 1))
+    n.client.timeout(at)
+    assert_eq(n.client.fired, 1)
+    assert(n.client.deadline() == a.deadline() && a.deadline().is_some(), "the next deadline is armed")
+end a_due_connection_is_timed_out_once_whatever_else_the_heap_holds
+
 private soonest(a: Option[u64], b: Option[u64]) -> Option[u64] =
     a match
         Some(t) -> Some(sooner(b, t))

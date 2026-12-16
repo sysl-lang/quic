@@ -443,6 +443,85 @@ under_load_retries_only_once_the_handshakes_reach_the_limit()
     assert(kind_of(sent_by(n.server, 0).view()) == Retry, "the second, with one handshake running, is sent a Retry")
 end under_load_retries_only_once_the_handshakes_reach_the_limit
 
+// What a server that always retries answers a first Initial carrying `token` with, received from
+// `CLIENT_ADDR` at `now`; whether a connection was opened with the address proved.
+private answer_to_token(token: []const u8, now: u64) -> (PacketType, bool)
+    var n = net(client_cfg("hq-interop"), retrying(server_cfg(None), RetryPolicy.Always))
+    val c = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    c.token.extend(token)
+
+    val first = sent_by(n.client, 0)
+
+    n.server.receive(now, CLIENT_ADDR.bytes, Ecn.NotEct, first.view())
+
+    val kind = kind_of(sent_by(n.server, now).view())
+
+    val proved = n.server.accept() match
+        Some(v) -> v.validated
+        None -> false
+
+    (kind, proved)
+end answer_to_token
+
+private assert_retried(answer: (PacketType, bool), what: string)
+    val (kind, proved) = answer
+
+    assert(kind == Retry && !proved, s"$what: the token is ignored and the client retried")
+
+@test
+a_new_token_token_proves_the_address_and_any_other_is_ignored()
+    val k = static_key()
+    val key = token_key(k[..]).unwrap()
+    val good = key.seal_new_token(CLIENT_ADDR.bytes, 0).unwrap()
+
+    val (kind, proved) = answer_to_token(good.view(), 1)
+
+    assert(kind == Initial && proved, "a NEW_TOKEN token for this address skips the Retry")
+
+    // Another address, past its lifetime, another key: each is ignored, and the client is retried.
+    val elsewhere = key.seal_new_token("elsewhere:1".bytes, 0).unwrap()
+    val other_key = [u8(8); 32]
+    val other = token_key(other_key[..]).unwrap().seal_new_token(CLIENT_ADDR.bytes, 0).unwrap()
+
+    assert_retried(answer_to_token(elsewhere.view(), 1), "another address")
+    assert_retried(answer_to_token(good.view(), NEW_TOKEN_LIFETIME + 1), "past its lifetime")
+    assert_retried(answer_to_token(other.view(), 1), "another key")
+end a_new_token_token_proves_the_address_and_any_other_is_ignored
+
+@test
+a_retry_to_another_connection_id_is_ignored()
+    val c = new_client(client_cfg("hq-interop"))
+    var out = [u8(0); 1500]
+
+    while c.transmit(0, out[..]).is_some()
+        ()
+
+    // Both carry a tag made from the client's first Destination Connection ID; only the one sent to
+    // the client's own Source Connection ID is its Retry (RFC 9000 §17.2.5.2).
+    val odcid = c.original_dcid.bytes[..<usize(c.original_dcid.len)]
+    val token = [u8(1); 40]
+    var a = [u8(0); 256]
+    var e = encoder(a[..])
+
+    assert(put_sealed_retry(&e, cid_of(0x99, 8), server_cid(), token[..], odcid), "a Retry")
+
+    var stray = copy_of(e.written())
+
+    c.receive(1, stray.view_mut())
+    assert(c.retry_scid.is_none(), "a Retry to another ID is dropped")
+
+    var b = [u8(0); 256]
+    var f = encoder(b[..])
+
+    assert(put_sealed_retry(&f, c.local_cid, server_cid(), token[..], odcid), "a Retry")
+
+    var mine = copy_of(f.written())
+
+    c.receive(1, mine.view_mut())
+    assert(c.retry_scid == Some(server_cid()), "the same Retry to the client's ID is taken")
+end a_retry_to_another_connection_id_is_ignored
+
 // -- Stateless Reset (RFC 9000 §10.3) ---------------------------------------------------------------
 
 @test
@@ -550,17 +629,18 @@ resets_are_limited_per_second_and_capped_in_size()
 
     var out = [u8(0); 1500]
     var to = [u8(0); 28]
-    var count: u32 = 0
+    var count = 0
 
+    // At most 32 resets a second, each capped at 43 bytes, whatever drew it.
     loop
         n.server.transmit(0, out[..], to[..]) match
             Some(t) ->
-                assert_eq(t.len, MAX_RESET_LEN)
+                assert_eq(t.len, 43)
                 count += 1
             None -> break
     end loop
 
-    assert_eq(count, RESETS_PER_SECOND)
+    assert_eq(count, 32)
 
     n.server.receive(1_000_000, CLIENT_ADDR.bytes, Ecn.NotEct, big[..])
     assert_eq(drain(n.server, 1_000_000), 1)
@@ -702,6 +782,60 @@ traffic_restarts_the_idle_timeout()
     assert(c.is_established(), "traffic kept it open past 5 s")
 end traffic_restarts_the_idle_timeout
 
+@test
+receiving_alone_restarts_the_idle_timeout()
+    var t = transport()
+
+    t.max_idle_timeout_ms = 5_000
+
+    val k = static_key()
+    var (n, c) = connected(client_with(t), server_config(server_tls(None), t, k[..]).unwrap())
+    val v = n.server.accept().unwrap()
+    val id = v.open_bidi().unwrap()
+
+    // The server writes every 3 s for 12 s. The client answers with ACKs alone, which elicit
+    // nothing, so only what it receives keeps it open (RFC 9000 §10.1).
+    for _ in 0..<4
+        n.run(n.now + 3_000_000)
+        v.write(id, "ping".bytes, false).unwrap()
+
+    n.run(n.now + 1_000_000)
+    assert(c.is_established(), "receiving kept the client open past 5 s")
+end receiving_alone_restarts_the_idle_timeout
+
+@test
+sending_into_silence_restarts_the_idle_timeout_once()
+    var t = transport()
+
+    t.max_idle_timeout_ms = 5_000
+
+    var (n, c) = connected(client_with(t), server_cfg(None))
+
+    // Four quiet seconds, then the client writes into a network that delivers nothing more. Its
+    // first ack-eliciting packet since it last heard from the server restarts the timeout; the
+    // probes after it do not.
+    n.now += 4_000_000
+
+    val wrote = n.now
+    val id = c.open_bidi().unwrap()
+
+    c.write(id, "anyone?".bytes, false).unwrap()
+
+    loop
+        drain(n.client, n.now)
+
+        val at = n.client.deadline() match
+            Some(d) -> d
+            None -> break
+
+        n.now = at
+        n.client.timeout(at)
+    end loop
+
+    assert(closed(c).kind == CloseKind.IdleTimeout, "the client timed out")
+    assert_eq(n.now, wrote + 5_000_000)
+end sending_into_silence_restarts_the_idle_timeout_once
+
 // -- closing and draining (RFC 9000 §10.2) ----------------------------------------------------------
 
 @test
@@ -783,6 +917,41 @@ a_draining_connection_sends_nothing()
     assert(c.send_datagram("x".bytes) == Err(DatagramError.ConnectionClosed), "and taking no datagram")
 end a_draining_connection_sends_nothing
 
+@test
+closing_and_draining_each_last_three_probe_timeouts()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+    val v = n.server.accept().unwrap()
+
+    // Ten quiet seconds pass before the application closes: the closing state counts from the
+    // close, not from the last thing the connection did.
+    n.now += 10_000_000
+
+    val closed_at = n.now
+    val until = n.now + SETTLE
+    var heard: Option[u64] = None
+    var c_done: Option[u64] = None
+    var v_done: Option[u64] = None
+
+    c.close(7, "bye")
+
+    loop
+        // A step first acts on the deadlines due at the time the step before moved to, and
+        // delivers at the time it moves to.
+        val was = n.now
+        val more = n.step(until)
+
+        if c_done.is_none() && c.is_done() then c_done = Some(was)
+        if v_done.is_none() && v.is_done() then v_done = Some(was)
+        if heard.is_none() && v.phase == Phase.Draining then heard = Some(n.now)
+        if !more then break
+    end loop
+
+    assert(c_done.is_some() && v_done.is_some() && heard.is_some(), "both ends finished")
+    assert_eq(c_done.unwrap(), closed_at + 3 * c.pto_period())
+    assert_eq(heard.unwrap(), closed_at + DELAY)
+    assert_eq(v_done.unwrap(), heard.unwrap() + 3 * v.pto_period())
+end closing_and_draining_each_last_three_probe_timeouts
+
 // -- DATAGRAM frames (RFC 9221) ---------------------------------------------------------------------
 
 @test
@@ -817,6 +986,35 @@ a_datagram_the_peer_cannot_take_is_refused()
     assert(d.send_datagram(copy_of([u8(1); 97][..]).view()).is_ok(), "the largest fits")
     assert(d.send_datagram(copy_of([u8(1); 98][..]).view()) == Err(DatagramError.TooLarge), "one byte more does not")
 end a_datagram_the_peer_cannot_take_is_refused
+
+@test
+the_largest_datagram_fills_the_peers_limit_exactly_with_the_length_it_needs()
+    // The limit counts the type byte and a length of one byte up to 63 bytes of payload, two
+    // beyond; a limit of 1 or 2 fits no payload, and none underflows (RFC 9221 §3).
+    val limits: [8]u64 = [1, 2, 3, 64, 65, 66, 67, 100]
+    val most: [8]usize = [0, 0, 1, 62, 63, 63, 64, 97]
+
+    for i in 0..<8
+        var (n, c) = connected(client_with(datagram_transport(1200)), server_with(datagram_transport(limits[i])))
+        val v = n.server.accept().unwrap()
+
+        assert_eq(c.max_datagram(), most[i])
+
+        if most[i] > 0
+            var data: Buf[u8] = buf()
+
+            for _ in 0..<most[i]
+                data.push(9)
+
+            events_of(v)
+            c.send_datagram(data.view()).unwrap()
+            n.run(n.now + SETTLE)
+
+            val got = events_of(v)
+
+            assert(v.is_established() && got.len() == 1 && got[0] == Event.Datagram(data), s"a limit of ${limits[i]} takes ${most[i]} bytes")
+    end for
+end the_largest_datagram_fills_the_peers_limit_exactly_with_the_length_it_needs
 
 @test
 a_datagram_never_exceeds_a_packet_even_when_the_peer_takes_more()

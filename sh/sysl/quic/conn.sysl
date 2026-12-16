@@ -289,6 +289,9 @@ struct Connection
     private[quic] close_application: bool
     private[quic] close_reason: Buf[u8]
     private[quic] close_until: u64
+    // Whether `close_until` counts from a time the connection was told. `close` is told none, so its
+    // closing state counts from the next `timeout` or `transmit`.
+    private[quic] close_timed: bool
     // Datagrams that arrived in the closing state; the close is sent again on the 1st, 2nd, 4th,
     // 8th, ... of them, so it never answers more than a few of an attacker's.
     private[quic] arrived_closed: u64
@@ -412,6 +415,7 @@ struct Connection
         self.close_reason.clear()
         self.close_reason.extend(reason.bytes)
         self.begin_closing()
+        self.close_timed = false
         self.events.push(Event.Closed(Close(false, true, u64(self.close_code), reason, CloseKind.Error)))
     end close
 
@@ -419,8 +423,17 @@ struct Connection
     private begin_closing(*self)
         self.phase = Phase.Closing
         self.close_until = self.clock + 3 * self.pto_period()
+        self.close_timed = true
         self.datagrams.clear()
     end begin_closing
+
+    // Counts the closing state from `now` if `close` began it, which is told no time.
+    private[quic] time_the_close(*self, now: u64)
+        if self.close_timed then return
+
+        self.close_until = now + 3 * self.pto_period()
+        self.close_timed = true
+    end time_the_close
 
     // -- datagrams (RFC 9221) ---------------------------------------------------------------------
 
@@ -432,12 +445,14 @@ struct Connection
                 Some(p) -> u64(p.max_datagram_frame_size)
                 None -> 0
 
-        if peer == 0 then return 0
+        // The peer's limit counts the frame's type and length too (RFC 9221 §3): a payload of up to
+        // 63 bytes has a one-byte length, a longer one two. A limit under 3 fits no payload.
+        if peer < 3 then return 0
 
         // A short header with this end's longest ID, the longest packet number, a DATAGRAM frame's
         // type and a two-byte length, and the tag.
         val room = u64(MAX_DATAGRAM - 1 - MAX_CID_LEN - 4 - 3 - PACKET_TAG_LEN)
-        val frame = peer - 3
+        val frame = if peer <= 65 then peer - 2 else peer - 3
 
         usize(if frame < room then frame else room)
     end max_datagram
@@ -904,7 +919,9 @@ struct Connection
 
         if e.pos == 0 then return None
 
-        if self.phase == Phase.Closing then self.phase = Phase.Closed
+        if self.phase == Phase.Closing
+            self.time_the_close(now)
+            self.phase = Phase.Closed
 
         self.sent_bytes += u64(e.pos)
 
@@ -1111,6 +1128,7 @@ private fresh(side: Side, config: &sync Config, tls: &QuicTls, local: Connection
         close_application = false,
         close_reason = buf(),
         close_until = 0,
+        close_timed = true,
         arrived_closed = 0,
         idle_since = 0,
         sent_eliciting_since = false,

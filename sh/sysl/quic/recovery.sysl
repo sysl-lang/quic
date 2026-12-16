@@ -441,6 +441,8 @@ impl Connection
         self.clock = now
 
         if self.phase != Phase.Open
+            self.time_the_close(now)
+
             if self.phase != Phase.Done && now >= self.close_until then self.phase = Phase.Done
 
             return

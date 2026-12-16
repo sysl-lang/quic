@@ -680,7 +680,9 @@ struct RecvStream
    resumption and 0-RTT, accepted and rejected; NAT rebinding mid-transfer; 1000 concurrent streams;
    stateless reset; idle timeout; corruption.
 4. **Self-interop over real UDP.** `bin/echo.sysl`, client against server on loopback, in a test
-   using a per-test port (`sysl.process.pid()`-derived), so parallel test runs never collide.
+   with both sockets bound to port 0 and the kernel's choice read back, so parallel test runs never
+   collide. Several streams (one many times its flow-control window, one empty), DATAGRAM frames and
+   a clean close at both ends; every wait is bounded and a timeout fails with what was still owed.
 5. **ASan**: `SYSL_EXTRA_CFLAGS="-fsanitize=address -g" sysl test .`, with instrumentation confirmed
    by the runner's `instrumented:` line, gating every item that touches `crypto`, `tls` or the
    codec.

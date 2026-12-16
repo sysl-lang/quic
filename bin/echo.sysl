@@ -1,0 +1,686 @@
+// echo: a QUIC echo server and client over UDP on this machine.
+//
+//     echo server [port]            echo every stream and DATAGRAM back, until killed
+//     echo client <port> <text>     send <text> on a stream and as a datagram, print what comes back
+//
+// It is the whole sans-I/O contract in one loop: send what `transmit` hands out, feed `receive` what
+// the socket holds, call `timeout` once `deadline` has passed, and run the application between.
+// Both ends listen on 127.0.0.1 and speak the ALPN protocol "echo"; the server's certificate is a
+// self-signed one for `localhost`, which the client trusts and nothing else does.
+
+import sh.sysl.openssl.{client, server}
+import sh.sysl.quic.{Close, Connection, Ecn, Endpoint, Event, StreamError, Transport, client_config, endpoint, fill_random, server_config, transport}
+import sysl.buf.{Buf, buf}
+import sysl.fs.IoError
+import sysl.net.{Address, Family, UdpSocket, ipv4, ipv6, udp_socket, would_block}
+import sysl.text.{from_utf8_lossy, parse_int}
+import sysl.time.{millis, monotonic, sleep}
+
+// The ALPN protocol both ends offer.
+private val PROTOCOL: string = "echo"
+
+// The largest DATAGRAM frame either end takes.
+private val DATAGRAM_FRAME: u64 = 1200
+
+// Where a socket asks the kernel for room, so a burst on the loopback is queued and not dropped.
+private val SOCKET_BUFFER: int = 2 * 1024 * 1024
+
+// How long the client mode waits for its echo, in microseconds.
+private val CLIENT_LIMIT: u64 = 10_000_000
+
+private certificate() -> string = raw"""
+    -----BEGIN CERTIFICATE-----
+    MIIBlTCCATugAwIBAgIUNnjUBn4q7ivoXFJz0saQZ08Pg5swCgYIKoZIzj0EAwIw
+    FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MDgyOTE3NTA0NVoYDzIxMjYwODA1
+    MTc1MDQ1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+    PQMBBwNCAARZbqWolNURbZ5e+9vJOe4TUurlpW+RHEs8akmv+IIIIA/rj97/iCuM
+    BhyvxVOtuyLYisY/u8tssfGB9Ae2cToOo2kwZzAdBgNVHQ4EFgQUVFT1Ath9z+UO
+    ZTtYvB+5kS4sWbowHwYDVR0jBBgwFoAUVFT1Ath9z+UOZTtYvB+5kS4sWbowDwYD
+    VR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwID
+    SAAwRQIgT5Z9B0gkwqI38hKMz4j6Qfz7soV1nIJDkQL2ybMM/v8CIQDL4P1sRuQe
+    l1AsfZSnSUHdcgf31iyWtYdG7TDjTT1SSQ==
+    -----END CERTIFICATE-----
+    """
+
+private key() -> string = raw"""
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBb9GvwtNPeyKbu1H
+    iKg570Z07OItc1S5qkEx3mMK0HGhRANCAARZbqWolNURbZ5e+9vJOe4TUurlpW+R
+    HEs8akmv+IIIIA/rj97/iCuMBhyvxVOtuyLYisY/u8tssfGB9Ae2cToO
+    -----END PRIVATE KEY-----
+    """
+
+// The time the endpoints read: microseconds on the monotonic clock.
+private clock() -> u64 = u64(monotonic().us)
+
+// -- addresses as the endpoint's bytes --------------------------------------------------------------
+
+// An address as the bytes the endpoint compares and hands back: the family (4 or 6), the port high
+// byte first, and the sixteen octets. An IPv6 scope is not kept.
+address_bytes(a: Address) -> [19]u8
+    var b = [u8(0); 19]
+    val port = a.port()
+    val o = a.octets()
+
+    b[0] = if a.family() == Family.Ipv6 then 6 else 4
+    b[1] = u8(port >> 8)
+    b[2] = u8(port & 0xff)
+
+    for i in 0..<16
+        b[3 + i] = o[i]
+
+    b
+end address_bytes
+
+// The address `address_bytes` wrote `b` from.
+address_of(b: []const u8) -> Address
+    val port = u16(b[1]) << 8 | u16(b[2])
+
+    if b[0] == 4 then return ipv4(b[3], b[4], b[5], b[6], port)
+
+    var groups = [u16(0); 8]
+
+    for i in 0..<8
+        groups[i] = u16(b[3 + 2 * i]) << 8 | u16(b[4 + 2 * i])
+
+    ipv6(groups, port)
+end address_of
+
+// -- one socket and its endpoint --------------------------------------------------------------------
+
+// A UDP socket on the loopback, non-blocking, on a port the kernel chose when `port` is 0.
+private bound(port: u16) -> Result[(UdpSocket, Address), IoError]
+    val here = ipv4(127, 0, 0, 1, port)
+    var s = udp_socket(here)?
+
+    s.bind(here)?
+    s.non_blocking()?
+    s.set_recv_buffer(SOCKET_BUFFER)?
+    s.set_send_buffer(SOCKET_BUFFER)?
+    Ok((s, s.local()?))
+end bound
+
+// An endpoint and the socket it speaks through.
+struct Peer
+    sock: UdpSocket
+    ep: &Endpoint
+    at: Address
+
+    // Runs the endpoint's timer if it is due, sends everything it has, and hands it every datagram
+    // waiting on the socket. Answers whether anything went either way.
+    pump(*self) -> Result[bool, IoError]
+        var moved = false
+        var out = [u8(0); 1500]
+        var to = [u8(0); 28]
+
+        if self.ep.deadline() is Some(t)
+            if t <= clock() then self.ep.timeout(clock())
+
+        loop
+            val t = self.ep.transmit(clock(), out[..], to[..]) match
+                Some(t) -> t
+                None -> break
+
+            // A datagram the kernel will not take now is a datagram lost, which QUIC recovers from.
+            self.sock.send_to(out[..<t.len], address_of(to[..<t.to_len])) match
+                Ok(_) -> ()
+                Err(e) if would_block(e) -> ()
+                Err(e) -> return Err(e)
+
+            moved = true
+        end loop
+
+        loop
+            val (n, from) = self.sock.recv_from(out[..]) match
+                Ok(got) -> got
+                Err(e) if would_block(e) -> break
+                Err(e) -> return Err(e)
+            val f = address_bytes(from)
+
+            self.ep.receive(clock(), f[..], Ecn.NotEct, out[..<n])
+            moved = true
+        end loop
+
+        Ok(moved)
+    end pump
+end Peer
+
+private transport_of(stream_window: u64, connection_window: u64) -> Transport
+    var t = transport()
+
+    t.initial_max_stream_data_bidi_local = stream_window
+    t.initial_max_stream_data_bidi_remote = stream_window
+    t.initial_max_stream_data_uni = stream_window
+    t.initial_max_data = connection_window
+    t.max_datagram_frame_size = DATAGRAM_FRAME
+    t
+end transport_of
+
+private failed(what: string, e: IoError) -> string = s"$what: $e"
+
+// A server on `port` (0: any free one) with transport `t`.
+private server_peer(port: u16, t: Transport) -> Result[Peer, string]
+    val tls = server(certificate().bytes, key().bytes).map_err(e -> s"server TLS: $e")?
+
+    tls.offer([PROTOCOL]).map_err(e -> s"server ALPN: $e")?
+
+    // A real server keeps its static key across restarts, so the reset tokens it issued stay good;
+    // this one lives as long as the process.
+    var k = [u8(0); 32]
+
+    if !fill_random(k[..]) then return Err("no random static key")
+
+    val config = server_config(tls, t, k[..]).map_err(e -> s"server config: $e")?
+    val (sock, at) = bound(port).map_err(e -> failed("server socket", e))?
+
+    Ok(Peer(sock, endpoint(config), at))
+end server_peer
+
+// A client on a free port with transport `t`, and its connection to `to`.
+private client_peer(to: Address, t: Transport) -> Result[(Peer, &Connection), string]
+    val tls = client().map_err(e -> s"client TLS: $e")?
+
+    tls.trust(certificate().bytes).map_err(e -> s"client trust: $e")?
+    tls.offer([PROTOCOL]).map_err(e -> s"client ALPN: $e")?
+
+    val config = client_config(tls, t).map_err(e -> s"client config: $e")?
+    val (sock, at) = bound(0).map_err(e -> failed("client socket", e))?
+    val ep = endpoint(config)
+    val dest = address_bytes(to)
+    val conn = ep.connect(clock(), dest[..], "localhost").map_err(e -> s"connect: $e")?
+
+    Ok((Peer(sock, ep, at), conn))
+end client_peer
+
+// -- the server's side: echo what arrives -----------------------------------------------------------
+
+// A stream the server echoes: what it has read and not yet written back, and whether the client
+// ended it.
+struct Echoing
+    id: u64
+    held: Buf[u8]
+    fin: bool
+    done: bool
+
+// One connection the server serves.
+struct Served
+    conn: &Connection
+    streams: Buf[Echoing]
+
+// Every connection the server has accepted, and how the last one to end ended.
+struct Echoer
+    served: Buf[Served]
+    last_close: Option[Close]
+    datagrams: usize
+
+    // Answers everything that arrived on each connection, and lets go of those that have closed.
+    step(*self)
+        var i: usize = 0
+
+        while i < self.served.len()
+            if self.serve(i) then i += 1 else _ = self.served.remove(i)
+    end step
+
+    // Answers connection `i`'s events and writes back what it can. False once it has closed.
+    private serve(*self, i: usize) -> bool
+        val conn = self.served[i].conn
+
+        loop
+            val ev = conn.poll() match
+                Some(e) -> e
+                None -> break
+
+            ev match
+                Event.StreamOpened(id) -> self.served[i].streams.push(Echoing(id, buf(), false, false))
+                Event.Readable(id) -> self.take(i, id)
+                Event.Datagram(d) ->
+                    // A datagram the queue has no room for is dropped, as a datagram may be.
+                    _ = conn.send_datagram(d.view())
+                    self.datagrams += 1
+                Event.Closed(why) ->
+                    self.last_close = Some(why)
+                    return false
+                _ -> ()
+        end loop
+
+        for j in 0..<self.served[i].streams.len()
+            self.give(i, j)
+
+        true
+    end serve
+
+    // Reads all that stream `id` of connection `i` has.
+    private take(*self, i: usize, id: u64)
+        val conn = self.served[i].conn
+        var into = [u8(0); 4096]
+
+        for j in 0..<self.served[i].streams.len()
+            val s = &self.served[i].streams[j]
+
+            if s.id != id then continue
+
+            loop
+                conn.read(id, into[..]) match
+                    Ok(r) ->
+                        s.held.extend(into[..<r.len])
+
+                        if r.fin
+                            s.fin = true
+                            return
+                    Err(_) -> return
+            end loop
+    end take
+
+    // Writes back what stream `j` of connection `i` holds, and ends it once the client's end has
+    // been read and everything written.
+    private give(*self, i: usize, j: usize)
+        val conn = self.served[i].conn
+        val s = &self.served[i].streams[j]
+
+        if s.done then return
+
+        if s.held.len() == 0 && !s.fin then return
+
+        conn.write(s.id, s.held.view(), s.fin) match
+            Ok(n) ->
+                var rest: Buf[u8] = buf()
+
+                rest.extend(s.held.view()[n..])
+                s.held = rest
+
+                if s.fin && s.held.len() == 0 then s.done = true
+            Err(StreamError.Blocked) -> ()
+            Err(_) -> s.done = true
+    end give
+end Echoer
+
+private accept_all(server: *Peer, e: *Echoer)
+    loop
+        val c = server.ep.accept() match
+            Some(c) -> c
+            None -> return
+
+        e.served.push(Served(c, buf()))
+    end loop
+end accept_all
+
+// -- the client's side: send, and collect what comes back -------------------------------------------
+
+// A stream the client sends `data` on, and what has come back on it.
+struct Asking
+    id: u64
+    data: Buf[u8]
+    sent: usize
+    // Whether the last byte and the FIN were taken.
+    finished: bool
+    back: Buf[u8]
+    ended: bool
+
+// What the client sends, and what it has had back.
+struct Asker
+    conn: &Connection
+    payloads: Buf[Buf[u8]]
+    datagrams: Buf[Buf[u8]]
+    streams: Buf[Asking]
+    started: bool
+    echoed: Buf[Buf[u8]]
+    lost: usize
+    closing: bool
+    closed: Option[Close]
+
+    // Answers the connection's events, sends once the handshake is confirmed, reads what came back,
+    // and closes once every stream and datagram is home.
+    step(*self) -> Result[unit, string]
+        loop
+            val ev = self.conn.poll() match
+                Some(e) -> e
+                None -> break
+
+            ev match
+                Event.HandshakeConfirmed -> self.start()?
+                Event.Datagram(d) -> self.echoed.push(d)
+                Event.DatagramLost -> self.lost += 1
+                Event.Closed(why) -> self.closed = Some(why)
+                _ -> ()
+        end loop
+
+        var into = [u8(0); 4096]
+
+        for j in 0..<self.streams.len()
+            val s = &self.streams[j]
+
+            // The FIN goes with the last byte, so an empty stream is written once all the same.
+            if !s.finished
+                self.conn.write(s.id, s.data.view()[s.sent..], true) match
+                    Ok(n) ->
+                        s.sent += n
+                        s.finished = s.sent == s.data.len()
+                    Err(StreamError.Blocked) -> ()
+                    Err(e) -> return Err(s"writing stream ${s.id}: $e")
+
+            while !s.ended
+                self.conn.read(s.id, into[..]) match
+                    Ok(r) ->
+                        s.back.extend(into[..<r.len])
+                        s.ended = r.fin
+                    Err(StreamError.Blocked) -> break
+                    Err(e) -> return Err(s"reading stream ${s.id}: $e")
+
+        if self.started && !self.closing && self.home() == self.streams.len() && self.echoed.len() + self.lost == self.datagrams.len()
+            self.conn.close(0, "done")
+            self.closing = true
+
+        Ok(())
+    end step
+
+    // Opens a stream for each payload and sends every datagram.
+    private start(*self) -> Result[unit, string]
+        for p in self.payloads.view()
+            val id = self.conn.open_bidi().map_err(e -> s"opening a stream: $e")?
+
+            self.streams.push(Asking(id, p, 0, false, buf(), false))
+
+        for d in self.datagrams.view()
+            self.conn.send_datagram(d.view()).map_err(e -> s"sending a datagram: $e")?
+
+        self.started = true
+        Ok(())
+    end start
+
+    // How many streams have been echoed to their end.
+    home(self) -> usize
+        var n: usize = 0
+
+        for s in self.streams.view()
+            if s.ended then n += 1
+
+        n
+    end home
+end Asker
+
+// -- one exchange, both ends in this process --------------------------------------------------------
+
+// What came back to the client, and how each end saw the connection close.
+struct Outcome
+    streams: Buf[Buf[u8]]
+    datagrams: Buf[Buf[u8]]
+    lost: usize
+    client_close: Close
+    server_close: Close
+    // Datagrams the server saw.
+    server_datagrams: usize
+
+// Runs a server and a client over the loopback in this process: the client sends each of
+// `payloads` on a stream of its own and each of `datagrams` as a DATAGRAM frame, the server echoes
+// them, and the client closes once all are back. Both ends must have freed the connection within
+// `limit` microseconds.
+exchange(payloads: Buf[Buf[u8]], datagrams: Buf[Buf[u8]], t: Transport, limit: u64) -> Result[Outcome, string]
+    var server = server_peer(0, t)?
+    var (client, conn) = client_peer(server.at, t)?
+    var echoer = Echoer(buf(), None, 0)
+    var asker = Asker(conn, payloads, datagrams, buf(), false, buf(), 0, false, None)
+    val give_up = clock() + limit
+
+    loop
+        accept_all(&server, &echoer)
+        echoer.step()
+        asker.step()?
+
+        var moved = client.pump().map_err(e -> failed("client socket", e))?
+
+        if server.pump().map_err(e -> failed("server socket", e))? then moved = true
+
+        if asker.closed.is_some() && echoer.last_close.is_some() && client.ep.open_connections() == 0 && server.ep.open_connections() == 0 then break
+
+        if clock() > give_up
+            val opened = if asker.started then "streams open" else "handshake not confirmed"
+
+            var short = ""
+
+            for s in asker.streams.view()
+                if !s.ended then short = s"$short; stream ${s.id} sent ${s.sent} of ${s.data.len()}, ${s.back.len()} back"
+
+            return Err(s"timed out: $opened, ${asker.home()} of ${asker.streams.len()} streams and ${asker.echoed.len()} of ${asker.datagrams.len()} datagrams back, client closed ${asker.closed.is_some()}, server closed ${echoer.last_close.is_some()}$short")
+
+        if !moved then sleep(millis(1))
+    end loop
+
+    var back: Buf[Buf[u8]] = buf()
+
+    for s in asker.streams.view()
+        back.push(s.back)
+
+    Ok(Outcome(back, asker.echoed, asker.lost, asker.closed.unwrap(), echoer.last_close.unwrap(), echoer.datagrams))
+end exchange
+
+// -- the program ------------------------------------------------------------------------------------
+
+main(args: []string)
+    exit(run(args))
+
+private run(args: []string) -> int
+    if args.len >= 2 && args[1] == "server" && args.len <= 3
+        val port = if args.len == 3 then parse_port(args[2]) else Some(u16(0))
+
+        if port is Some(p) then return serve(p)
+
+    if args.len == 4 && args[1] == "client"
+        if parse_port(args[2]) is Some(p) then return ask(p, args[3])
+
+    println("usage: echo server [port] | echo client <port> <text>")
+    2
+end run
+
+private parse_port(s: string) -> Option[u16] =
+    parse_int(s) match
+        Ok(n) if n >= 0 && n < 65536 -> Some(u16(n))
+        _ -> None
+
+// Echoes every connection on `port` until the process is killed.
+private serve(port: u16) -> int
+    var server = server_peer(port, transport_of(1024 * 1024, 16 * 1024 * 1024)) match
+        Ok(p) -> p
+        Err(e) ->
+            println("echo:", e)
+            return 1
+
+    println("echo: listening on", server.at.port())
+
+    var echoer = Echoer(buf(), None, 0)
+
+    loop
+        accept_all(&server, &echoer)
+        echoer.step()
+
+        val moved = server.pump() match
+            Ok(m) -> m
+            Err(e) ->
+                println("echo:", failed("socket", e))
+                return 1
+
+        if !moved then sleep(millis(1))
+    end loop
+end serve
+
+// Sends `text` to the server on `port` on a stream and as a datagram, and prints both echoes.
+private ask(port: u16, text: string) -> int
+    var payloads: Buf[Buf[u8]] = buf()
+    var one: Buf[u8] = buf()
+
+    one.extend(text.bytes)
+    payloads.push(one)
+
+    val t = transport_of(1024 * 1024, 16 * 1024 * 1024)
+    var (client, conn) = client_peer(ipv4(127, 0, 0, 1, port), t) match
+        Ok(made) -> made
+        Err(e) ->
+            println("echo:", e)
+            return 1
+    var asker = Asker(conn, payloads, payloads, buf(), false, buf(), 0, false, None)
+    val give_up = clock() + CLIENT_LIMIT
+
+    while asker.closed.is_none() || client.ep.open_connections() > 0
+        asker.step() match
+            Ok(_) -> ()
+            Err(e) ->
+                println("echo:", e)
+                return 1
+
+        val moved = client.pump() match
+            Ok(m) -> m
+            Err(e) ->
+                println("echo:", failed("socket", e))
+                return 1
+
+        if clock() > give_up
+            println("echo: no echo within", CLIENT_LIMIT / 1_000_000, "seconds")
+            return 1
+
+        if !moved then sleep(millis(1))
+
+    for s in asker.streams.view()
+        println("stream:", from_utf8_lossy(s.back.view()))
+
+    for d in asker.echoed.view()
+        println("datagram:", from_utf8_lossy(d.view()))
+
+    0
+end ask
+
+// -- tests -------------------------------------------------------------------------------------------
+
+// `n` bytes that differ from stream to stream and along each one.
+private pattern(n: usize, seed: usize) -> Buf[u8]
+    var b: Buf[u8] = buf()
+
+    for i in 0..<n
+        b.push(u8((i * 7 + seed * 31) % 251))
+
+    b
+end pattern
+
+private bufs(sizes: []const usize, seed: usize) -> Buf[Buf[u8]]
+    var out: Buf[Buf[u8]] = buf()
+
+    for i in 0..<sizes.len
+        out.push(pattern(sizes[i], seed + i))
+
+    out
+end bufs
+
+// Whether `xs` holds exactly the same buffers as `ys`, in any order.
+private same_set(xs: []const Buf[u8], ys: []const Buf[u8]) -> bool
+    if xs.len != ys.len then return false
+
+    var used = [false; 64]
+
+    for x in xs
+        var found = false
+
+        for j in 0..<ys.len
+            if !used[j] && ys[j].view() == x.view()
+                used[j] = true
+                found = true
+                break
+
+        if !found then return false
+
+    true
+end same_set
+
+private val LIMIT: u64 = 20_000_000
+
+// A clean close at both ends: the client's own code 0, which the server heard from it.
+private check_clean_close(o: Outcome)
+    assert(!o.client_close.by_peer && o.client_close.application && o.client_close.code == 0, s"the client closed it: ${o.client_close}")
+    assert(o.server_close.by_peer && o.server_close.application && o.server_close.code == 0, s"the server heard the client close: ${o.server_close}")
+    assert(o.server_close.reason == "done", s"the reason arrived: ${o.server_close.reason}")
+end check_clean_close
+
+@test("a stream and a datagram echo over loopback UDP, and the connection closes cleanly at both ends")
+one_stream_and_one_datagram()
+    val sent = bufs([5], 1)
+    val dgrams = bufs([5], 2)
+    val o = exchange(sent, dgrams, transport_of(1024 * 1024, 16 * 1024 * 1024), LIMIT).unwrap()
+
+    assert_eq(o.streams.len(), 1)
+    assert(o.streams[0].view() == sent[0].view(), "the stream came back whole")
+    assert(same_set(o.datagrams.view(), dgrams.view()), "the datagram came back")
+    assert_eq(o.server_datagrams, 1)
+    check_clean_close(o)
+end one_stream_and_one_datagram
+
+@test("several streams echo, one of them many times its flow-control window, with datagrams among them")
+streams_past_the_window_and_datagrams()
+    val window: u64 = 16 * 1024
+    val sizes: [6]usize = [0, 1, 1000, 1200, 5000, 200_000]
+    val sent = bufs(sizes[..], 10)
+    val dgrams = bufs([1, 100, 500, 1000, 7, 64, 3, 900], 40)
+
+    val connection_window: u64 = 64 * 1024
+
+    assert(u64(sizes[5]) > 10 * window && u64(sizes[5]) > 3 * connection_window, "the long stream is past both windows")
+
+    val o = exchange(sent, dgrams, transport_of(window, connection_window), LIMIT).unwrap()
+
+    assert_eq(o.streams.len(), sent.len())
+
+    for i in 0..<sent.len()
+        assert(o.streams[i].len() == sent[i].len(), s"stream $i came back ${o.streams[i].len()} bytes of ${sent[i].len()}")
+        assert(o.streams[i].view() == sent[i].view(), s"stream $i came back intact and in order")
+
+    assert_eq(o.lost, 0)
+    assert(same_set(o.datagrams.view(), dgrams.view()), "every datagram came back as it was sent")
+    check_clean_close(o)
+end streams_past_the_window_and_datagrams
+
+@test("fifty streams at once all echo")
+fifty_streams()
+    var sizes = [usize(0); 50]
+
+    for i in 0..<50
+        sizes[i] = 10 + i * 37
+
+    val sent = bufs(sizes[..], 3)
+    val o = exchange(sent, buf(), transport_of(1024 * 1024, 16 * 1024 * 1024), LIMIT).unwrap()
+
+    for i in 0..<sent.len()
+        assert(o.streams[i].view() == sent[i].view(), s"stream $i came back intact")
+
+    check_clean_close(o)
+end fifty_streams
+
+@test("an exchange that cannot finish in time ends with a message, not a hang")
+an_exchange_out_of_time_says_so()
+    val r = exchange(bufs([100_000], 5), buf(), transport_of(1024, 1024 * 4), 1)
+
+    r match
+        Ok(_) -> assert(false, "a microsecond is not enough for a handshake")
+        Err(e) -> assert(e.starts_with("timed out:"), s"the message says what happened: $e")
+end an_exchange_out_of_time_says_so
+
+@test("an IPv4 address round-trips through the endpoint's bytes")
+ipv4_address_bytes()
+    val a = ipv4(127, 0, 0, 1, 4433)
+    val b = address_bytes(a)
+
+    assert_eq(b[0], u8(4))
+    assert_eq(b[1], u8(0x11))
+    assert_eq(b[2], u8(0x51))
+    assert(address_of(b[..]) == a, "the same address back")
+    assert(address_of(address_bytes(ipv4(10, 1, 2, 3, 0))[..]) == ipv4(10, 1, 2, 3, 0), "port 0 too")
+    assert(address_bytes(ipv4(127, 0, 0, 1, 1)) != address_bytes(ipv4(127, 0, 0, 2, 1)), "addresses differ in their bytes")
+    assert(address_bytes(ipv4(127, 0, 0, 1, 1)) != address_bytes(ipv4(127, 0, 0, 1, 2)), "ports differ in their bytes")
+end ipv4_address_bytes
+
+@test("an IPv6 address round-trips through the endpoint's bytes and differs from IPv4")
+ipv6_address_bytes()
+    val a = ipv6([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 65535)
+    val b = address_bytes(a)
+
+    assert_eq(b[0], u8(6))
+    assert_eq(b[3], u8(0x20))
+    assert_eq(b[18], u8(1))
+    assert(address_of(b[..]) == a, "the same address back")
+    assert(address_bytes(ipv6([0; 8], 1)) != address_bytes(ipv4(0, 0, 0, 0, 1)), "the family is in the bytes")
+end ipv6_address_bytes

@@ -53,6 +53,8 @@ enum Sent derives Eq, Display
     DataBlocked(at: u62)
     MaxStreams(bidi: bool)
     StreamsBlocked(bidi: bool, at: u62)
+    // A DATAGRAM frame (RFC 9221): never sent again, but its loss is reported.
+    Datagram
 end Sent
 
 // One packet this end sent and the peer has not yet acknowledged.

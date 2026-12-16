@@ -56,12 +56,21 @@ struct Config
     tls: Tls
     // The length of the connection IDs this endpoint issues: 0 (client only) or 4 through 20.
     cid_len: u8
+    // When a server answers a first Initial with a Retry.
+    retry: RetryPolicy
     // 32 bytes keying stateless-reset tokens and token sealing. Survives restarts, so a peer's old
     // token still validates.
     static_key: [32]u8
 
 // The connection ID length a configuration issues unless told otherwise.
 val DEFAULT_CID_LEN: u8 = 8
+
+// `config` with its Retry policy `policy`; `server_config` makes one that never sends Retry.
+retrying(config: &sync Config, policy: RetryPolicy) -> &sync Config
+    val made: &sync Config = Config(config.transport, config.tls, config.cid_len, policy, config.static_key)
+
+    made
+end retrying
 
 // A client's configuration. `t`'s values must be ones its transport parameters can carry (RFC 9000
 // §18.2): each below 2^62, `max_udp_payload_size` at least 1200, `ack_delay_exponent` at most 20,
@@ -72,7 +81,7 @@ val DEFAULT_CID_LEN: u8 = 8
 client_config(tls: &sync Client, t: Transport) -> Result[&sync Config, QuicError]
     check_transport(t)?
 
-    val made: &sync Config = Config(t, Tls.ClientTls(tls), DEFAULT_CID_LEN, [0; 32])
+    val made: &sync Config = Config(t, Tls.ClientTls(tls), DEFAULT_CID_LEN, RetryPolicy.Never, [0; 32])
 
     Ok(made)
 end client_config
@@ -89,7 +98,7 @@ server_config(tls: &sync Server, t: Transport, static_key: []const u8) -> Result
     for i in 0..<32
         key[i] = static_key[i]
 
-    val made: &sync Config = Config(t, Tls.ServerTls(tls), DEFAULT_CID_LEN, key)
+    val made: &sync Config = Config(t, Tls.ServerTls(tls), DEFAULT_CID_LEN, RetryPolicy.Never, key)
 
     Ok(made)
 end server_config
@@ -170,6 +179,10 @@ enum Event derives Eq, Display
     StopSending(id: u64, code: u64)
     // The peer raised a stream limit.
     StreamsAvailable(bidi: bool)
+    // A DATAGRAM frame's payload arrived (RFC 9221).
+    Datagram(data: Buf[u8])
+    // A DATAGRAM this end sent was declared lost; it is never sent again.
+    DatagramLost
     Closed(why: Close)
 end Event
 
@@ -178,11 +191,28 @@ private[quic] enum Phase derives Display
     Open
     // A CONNECTION_CLOSE is to be sent.
     Closing
-    // This end's CONNECTION_CLOSE went out; nothing more is sent.
+    // This end's CONNECTION_CLOSE went out. Until `close_until` it is sent again, rate-limited, in
+    // answer to what still arrives (RFC 9000 §10.2.1).
     Closed
-    // The peer closed; nothing more is sent (RFC 9000 §10.2.2).
+    // The peer closed; nothing more is sent until `close_until` (RFC 9000 §10.2.2).
     Draining
+    // Nothing is left: the endpoint frees the connection.
+    Done
 end Phase
+
+// Why sending a DATAGRAM frame was refused.
+enum DatagramError derives Eq, Display
+    // The peer does not take DATAGRAM frames, or has not said yet.
+    Disabled
+    // Larger than the peer takes, or than a packet holds.
+    TooLarge
+    // The connection is closing or closed.
+    ConnectionClosed
+    // As many as `DATAGRAM_QUEUE` are already waiting to go.
+    Full
+
+// How many DATAGRAM payloads wait to be sent at most.
+val DATAGRAM_QUEUE: usize = 64
 
 // One QUIC connection, at either end.
 struct Connection
@@ -254,6 +284,32 @@ struct Connection
     // The time of the call being handled.
     private[quic] clock: u64
 
+    // Closing: whether the CONNECTION_CLOSE is the application's (type 0x1d), its reason, and when
+    // the closing or draining state ends (three probe timeouts after it began, RFC 9000 §10.2).
+    private[quic] close_application: bool
+    private[quic] close_reason: Buf[u8]
+    private[quic] close_until: u64
+    // Datagrams that arrived in the closing state; the close is sent again on the 1st, 2nd, 4th,
+    // 8th, ... of them, so it never answers more than a few of an attacker's.
+    private[quic] arrived_closed: u64
+
+    // Idle timeout (RFC 9000 §10.1): when activity last restarted it, and whether an ack-eliciting
+    // packet has gone since a packet was last received, which only the first of restarts it.
+    private[quic] idle_since: u64
+    private[quic] sent_eliciting_since: bool
+
+    // A client: the token its Initials carry, from a Retry, and the Source Connection ID of the
+    // Retry, which the server's transport parameters must name (RFC 9000 §7.3).
+    private[quic] token: Buf[u8]
+    private[quic] retry_scid: Option[ConnectionId]
+
+    // Whether any packet of the datagram being received opened: one where none did may be a
+    // Stateless Reset (RFC 9000 §10.3.1).
+    private[quic] opened_any: bool
+
+    // DATAGRAM payloads waiting to go, oldest first.
+    private[quic] datagrams: Buf[Buf[u8]]
+
     side(self) -> Side = self.role
 
     // The application protocol ALPN settled on, once the handshake is complete.
@@ -277,12 +333,16 @@ struct Connection
     end poll
 
     // When the connection must next be called even if nothing arrives: `timeout` then `transmit`.
-    // The earliest of a delayed ACK, the loss-detection timer and the pacer's release; `None` when
-    // nothing is pending.
+    // The earliest of a delayed ACK, the loss-detection timer, the pacer's release and the idle
+    // timeout; the end of the closing or draining state once closed; `None` when it is done.
     deadline(self) -> Option[u64]
-        if self.phase != Phase.Open then return None
+        if self.phase == Phase.Done then return None
+        if self.phase != Phase.Open then return Some(self.close_until)
 
+        val idle = self.idle_deadline()
         var soonest = self.recovery.timer
+
+        if idle is Some(t) then soonest = Some(sooner(soonest, t))
 
         // A server at its amplification limit sends no new data until more arrives, and nothing at
         // all once even an ACK would not fit.
@@ -299,18 +359,146 @@ struct Connection
         soonest
     end deadline
 
+    // Whether the connection is over and holds nothing the endpoint must keep.
+    is_done(self) -> bool = self.phase == Phase.Done
+
+    // When the idle timeout ends the connection: the smaller of the two ends' `max_idle_timeout`s
+    // where both announce one, no less than three probe timeouts (RFC 9000 §10.1); `None` when
+    // neither announces one.
+    private[quic] idle_deadline(self) -> Option[u64]
+        val local = u64(self.config.transport.max_idle_timeout_ms)
+
+        val peer =
+            self.peer_params match
+                Some(p) -> u64(p.max_idle_timeout)
+                None -> 0
+
+        val ms = if local == 0 then peer elif peer == 0 || local < peer then local else peer
+
+        if ms == 0 then return None
+
+        val floor = self.pto_period() * 3
+        val period = if ms * 1000 > floor then ms * 1000 else floor
+
+        Some(self.idle_since + period)
+    end idle_deadline
+
+    // One probe timeout, without backoff: what the closing and draining states and the idle
+    // timeout's floor are measured in.
+    private[quic] pto_period(self) -> u64 = self.recovery.rtt.pto_base() + self.peer_max_ack_delay()
+
+    // Ends the connection at once with no packet sent: the idle timeout, a Stateless Reset, or a
+    // Version Negotiation naming no version this end speaks.
+    private[quic] end_now(*self, kind: CloseKind)
+        if self.phase == Phase.Done then return
+
+        val already = self.phase != Phase.Open
+
+        self.phase = Phase.Done
+
+        if !already then self.events.push(Event.Closed(Close(false, false, 0, "", kind)))
+    end end_now
+
+    // Closes the connection with the application's `code` and `reason`: a CONNECTION_CLOSE of type
+    // 0x1d goes out, or, in a packet sent before the handshake completes, one of type 0x1c carrying
+    // APPLICATION_ERROR, which hides the application's code from an unauthenticated peer
+    // (RFC 9000 §10.2.3). The connection then closes for three probe timeouts and reports `Closed`.
+    close(*self, code: u64, reason: string)
+        if self.phase != Phase.Open then return
+
+        self.close_application = true
+        self.close_code = u62(code & u64(MAX_VARINT))
+        self.close_frame_type = 0
+        self.close_reason.clear()
+        self.close_reason.extend(reason.bytes)
+        self.begin_closing()
+        self.events.push(Event.Closed(Close(false, true, u64(self.close_code), reason, CloseKind.Error)))
+    end close
+
+    // Enters the closing state: the CONNECTION_CLOSE is to be sent.
+    private begin_closing(*self)
+        self.phase = Phase.Closing
+        self.close_until = self.clock + 3 * self.pto_period()
+        self.datagrams.clear()
+    end begin_closing
+
+    // -- datagrams (RFC 9221) ---------------------------------------------------------------------
+
+    // The largest DATAGRAM payload this end may send now: what the peer takes and what fits in a
+    // 1-RTT packet of `MAX_DATAGRAM` bytes; 0 when the peer takes none.
+    max_datagram(self) -> usize
+        val peer =
+            self.peer_params match
+                Some(p) -> u64(p.max_datagram_frame_size)
+                None -> 0
+
+        if peer == 0 then return 0
+
+        // A short header with this end's longest ID, the longest packet number, a DATAGRAM frame's
+        // type and a two-byte length, and the tag.
+        val room = u64(MAX_DATAGRAM - 1 - MAX_CID_LEN - 4 - 3 - PACKET_TAG_LEN)
+        val frame = peer - 3
+
+        usize(if frame < room then frame else room)
+    end max_datagram
+
+    // Queues `data` to go in a DATAGRAM frame. It is sent once, in its own order with the others; a
+    // loss is reported as `DatagramLost` and never repaired.
+    send_datagram(*self, data: []const u8) -> Result[unit, DatagramError]
+        if self.phase != Phase.Open then return Err(DatagramError.ConnectionClosed)
+
+        val limit = self.max_datagram()
+
+        if limit == 0 then return Err(DatagramError.Disabled)
+        if data.len > limit then return Err(DatagramError.TooLarge)
+        if self.datagrams.len() >= DATAGRAM_QUEUE then return Err(DatagramError.Full)
+
+        var copy: Buf[u8] = buf()
+
+        copy.extend(data)
+        self.datagrams.push(copy)
+        Ok(())
+    end send_datagram
+
+    // A DATAGRAM frame arrived. One this end did not announce it takes, or larger than it
+    // announced, is PROTOCOL_VIOLATION (RFC 9221 §3).
+    private on_datagram(*self, data: []const u8) -> Result[unit, TransportError]
+        val limit = u64(self.config.transport.max_datagram_frame_size)
+
+        // The frame's size: its type, a length of up to eight bytes, and the payload.
+        if limit == 0 || u64(data.len) + 1 + u64(varint_len(u62(data.len))) > limit then return Err(ProtocolViolation)
+
+        var copy: Buf[u8] = buf()
+
+        copy.extend(data)
+        self.events.push(Event.Datagram(copy))
+        Ok(())
+    end on_datagram
+
     // -- receiving -------------------------------------------------------------------------------
 
     // A datagram arrived at `now`. It is decrypted in place, so `datagram` is changed. Packets that
     // do not parse, do not open or belong to no live space are dropped (RFC 9000 §12.2), and ones
     // whose keys have not arrived yet are held for them; an error in one that opened closes the
     // connection.
+    //
+    // A closed connection answers what arrives with its CONNECTION_CLOSE again, on the 1st, 2nd,
+    // 4th, ... datagram; a draining one reads nothing. A datagram none of whose packets open and
+    // which ends in the peer's stateless-reset token ends the connection (RFC 9000 §10.3.1).
     private[quic] receive(*self, now: u64, datagram: []u8)
         self.clock = now
+
+        if self.phase == Phase.Closed
+            self.arrived_closed += 1
+
+            if self.arrived_closed & (self.arrived_closed - 1) == 0 then self.phase = Phase.Closing
+
+            return
 
         if self.phase != Phase.Open then return
 
         self.received_bytes += u64(datagram.len)
+        self.opened_any = false
 
         var walk = packets(datagram, usize(self.local_cid.len))
 
@@ -322,6 +510,10 @@ struct Connection
             if !self.receive_one(now, datagram, h) then return
         end loop
 
+        if !self.opened_any && self.is_stateless_reset(datagram)
+            self.end_now(CloseKind.StatelessReset)
+            return
+
         self.open_early(now)
 
         // More received may lift the amplification limit, which re-arms the timer.
@@ -332,6 +524,14 @@ struct Connection
     // no longer open.
     private receive_one(*self, now: u64, datagram: []u8, h: Header) -> bool
         self.frame_in_hand = 0
+
+        if h.kind == VersionNegotiation
+            self.on_version_negotiation(h)
+            return self.phase == Phase.Open
+
+        if h.kind == Retry
+            self.on_retry(datagram[h.start..<h.end], h)
+            return true
 
         self.receive_packet(now, datagram, h) match
             Ok(_) -> ()
@@ -419,6 +619,11 @@ struct Connection
                 self.dropped += 1
                 return Ok(())
 
+        // A packet that opens restarts the idle timeout (RFC 9000 §10.1).
+        self.opened_any = true
+        self.idle_since = now
+        self.sent_eliciting_since = false
+
         // Reserved bits are checked only once the packet has opened (RFC 9000 §17.2).
         if opened.reserved_bits() != 0 then return Err(ProtocolViolation)
 
@@ -505,10 +710,12 @@ struct Connection
                 MaxStreamData(sid, max) -> self.on_max_stream_data(sid, max)?
                 MaxStreams(bidi, max) -> self.on_max_streams(bidi, max)
                 StreamDataBlocked(sid, _) -> self.on_stream_data_blocked(sid)?
+                Datagram(data) -> self.on_datagram(data)?
+                // A client sends no NEW_TOKEN (RFC 9000 §19.7).
+                NewToken(_) -> if self.role == Side.Server then return Err(ProtocolViolation)
                 // PADDING, PING, DATA_BLOCKED and STREAMS_BLOCKED ask nothing more: this end renews
-                // credit as the application reads. Connection IDs, paths, tokens and datagrams are
-                // not acted on by this version; they are still decoded, so a malformed one closes
-                // the connection.
+                // credit as the application reads. Connection IDs and paths are not acted on by
+                // this version; they are still decoded, so a malformed one closes the connection.
                 _ -> ()
 
             if self.phase != Phase.Open then return Ok(eliciting)
@@ -547,16 +754,102 @@ struct Connection
     private[quic] close_with(*self, e: TransportError)
         if self.phase != Phase.Open then return
 
-        self.phase = Phase.Closing
+        self.close_application = false
         self.close_code = e.code()
         self.close_frame_type = self.frame_in_hand
+        self.begin_closing()
         self.events.push(Event.Closed(Close(false, false, u64(e.code()), self.tls_failure, CloseKind.Error)))
     end close_with
 
+    // The peer's CONNECTION_CLOSE: the connection drains for three probe timeouts, sending nothing
+    // (RFC 9000 §10.2.2).
     private on_peer_close(*self, application: bool, code: u62, reason: []const u8)
         self.phase = Phase.Draining
+        self.close_until = self.clock + 3 * self.pto_period()
+        self.datagrams.clear()
         self.events.push(Event.Closed(Close(true, application, u64(code), from_utf8_lossy(reason), CloseKind.Error)))
     end on_peer_close
+
+    // A Version Negotiation packet, which only a client heeds, and only before anything from the
+    // server has opened. One that echoes the wrong IDs or lists version 1 is dropped (RFC 9000
+    // §6.2); otherwise no version is in common and the connection ends without a packet sent.
+    private on_version_negotiation(*self, h: Header)
+        if self.role != Side.Client || self.heard_from_peer || self.retry_scid.is_some()
+            self.dropped += 1
+            return
+
+        val echoes = h.dcid == self.local_cid.bytes[..<usize(self.local_cid.len)] && h.scid == self.original_dcid.bytes[..<usize(self.original_dcid.len)]
+        var lists_ours = false
+
+        for i in 0..<h.version_count()
+            if h.version_at(i) == QUIC_V1 then lists_ours = true
+
+        if !echoes || lists_ours
+            self.dropped += 1
+            return
+
+        self.end_now(CloseKind.VersionMismatch)
+    end on_version_negotiation
+
+    // A Retry (RFC 9000 §17.2.5.2), which a client takes once, before anything from the server has
+    // opened, and only with an integrity tag made from its first Destination Connection ID. The
+    // Initial keys are made again from the Retry's Source Connection ID, which every packet now goes
+    // to, and the Initial CRYPTO data goes again carrying the Retry's token.
+    private on_retry(*self, packet: []const u8, h: Header)
+        val odcid = self.original_dcid.bytes[..<usize(self.original_dcid.len)]
+
+        if self.role != Side.Client || self.heard_from_peer || self.retry_scid.is_some() || h.dcid != self.local_cid.bytes[..<usize(self.local_cid.len)] || !retry_is_authentic(odcid, packet)
+            self.dropped += 1
+            return
+
+        val scid = connection_id(h.scid).unwrap()
+
+        val keys = initial_keys(h.scid) match
+            Ok(k) -> k
+            Err(_) ->
+                self.dropped += 1
+                return
+
+        self.retry_scid = Some(scid)
+        self.remote_cid = scid
+        self.token.clear()
+        self.token.extend(h.token)
+        self.spaces[0].write_keys = Some(keys.client)
+        self.spaces[0].read_keys = Some(keys.server)
+
+        // What the first Initials carried goes again; they are no longer in flight.
+        for p in self.spaces[0].sent.view()
+            if p.in_flight
+                val size = u64(p.size)
+
+                self.recovery.bytes_in_flight = if self.recovery.bytes_in_flight > size then self.recovery.bytes_in_flight - size else 0
+
+            for f in p.frames.view()
+                if f is CryptoData(offset, len) then self.spaces[0].crypto_send.requeue(offset, len)
+
+        self.spaces[0].sent.clear()
+        self.spaces[0].loss_time = None
+        self.recovery.last_eliciting[0] = None
+        self.recovery.pto_count = 0
+        self.set_timer()
+    end on_retry
+
+    // Whether `datagram`, none of whose packets opened, is a Stateless Reset from the peer: at
+    // least 21 bytes ending in the token the peer's transport parameters gave (RFC 9000 §10.3).
+    private[quic] is_stateless_reset(self, datagram: []const u8) -> bool
+        if datagram.len < MIN_RESET_LEN then return false
+
+        val token = self.peer_params match
+            Some(p) ->
+                p.stateless_reset_token match
+                    Some(t) -> t
+                    None -> return false
+            None -> return false
+
+        val tail = datagram[datagram.len - RESET_TOKEN_LEN..]
+
+        equal_tokens(tail, token.bytes[..])
+    end is_stateless_reset
 
     // -- sending ---------------------------------------------------------------------------------
 
@@ -637,7 +930,7 @@ struct Connection
 
     // Whether space `i` has new ack-eliciting data waiting.
     private has_data(self, i: usize) -> bool =
-        self.spaces[i].crypto_send.has_unsent() || (i == 2 && (self.handshake_done_pending || self.has_stream_frames()))
+        self.spaces[i].crypto_send.has_unsent() || (i == 2 && (self.handshake_done_pending || self.has_stream_frames() || self.datagrams.len() > 0))
 
     // Writes, seals and records one packet of space `i`. `pad` says the datagram must reach 1200
     // bytes, and becomes so when this packet makes it so; `later` that another space wants to send
@@ -656,6 +949,7 @@ struct Connection
 
         val mark =
             if i == 2 then begin_short(e, self.remote_cid, false, false, pn, pn_size)
+            elif i == 0 then begin_long(e, kind, QUIC_V1, self.remote_cid, self.local_cid, self.token.view(), pn, pn_size)
             else begin_long(e, kind, QUIC_V1, self.remote_cid, self.local_cid, none, pn, pn_size)
 
         val m = mark match
@@ -667,7 +961,12 @@ struct Connection
         val probing = !limited && self.probes[i] > 0
 
         if self.phase == Phase.Closing
-            Frame.ConnectionClose(self.close_code, self.close_frame_type, none).put(e)
+            if !self.close_application
+                Frame.ConnectionClose(self.close_code, self.close_frame_type, none).put(e)
+            elif i == 2
+                Frame.ApplicationClose(self.close_code, self.close_reason.view()).put(e)
+            else
+                Frame.ConnectionClose(TransportError.ApplicationError.code(), 0, none).put(e)
         else
             if self.spaces[i].ack_pending then self.spaces[i].put_ack_frame(e, now, self.ack_exponent(i), &frames)
 
@@ -689,6 +988,14 @@ struct Connection
 
                 if i == 2 && self.put_stream_frames(e, &frames) then eliciting = true
             end if
+
+            // DATAGRAM frames go with the window's room, as stream data does, but never as a
+            // probe's repair: each is sent once (RFC 9221 §5).
+            if i == 2 && !limited && self.datagrams.len() > 0 && self.may_send_data(now)
+                while self.datagrams.len() > 0 && put_datagram(e, self.datagrams[0].view(), false)
+                    self.datagrams.remove(0)
+                    frames.push(Sent.Datagram)
+                    eliciting = true
 
             // A probe with nothing else to carry is a PING.
             if probing && !eliciting && Frame.Ping.put(e) then eliciting = true
@@ -716,6 +1023,11 @@ struct Connection
             return false
 
         if probing && eliciting then self.probes[i] -= 1
+
+        // The first ack-eliciting packet since one was received restarts the idle timeout.
+        if eliciting && !self.sent_eliciting_since
+            self.idle_since = now
+            self.sent_eliciting_since = true
 
         val p = SentPacket(pn, now, u32(e.pos - start), eliciting, eliciting || padded, frames)
 
@@ -795,13 +1107,23 @@ private fresh(side: Side, config: &sync Config, tls: &QuicTls, local: Connection
         early_opened = 0,
         streams = streams(config.transport),
         unrecorded = false,
-        clock = 0)
+        clock = 0,
+        close_application = false,
+        close_reason = buf(),
+        close_until = 0,
+        arrived_closed = 0,
+        idle_since = 0,
+        sent_eliciting_since = false,
+        token = buf(),
+        retry_scid = None,
+        opened_any = false,
+        datagrams = buf())
 
     Ok(made)
 end fresh
 
 // The transport parameters `p` as bytes.
-private encoded_params(p: TransportParams, from_server: bool) -> Result[Buf[u8], QuicError]
+private[quic] encoded_params(p: TransportParams, from_server: bool) -> Result[Buf[u8], QuicError]
     var scratch = [u8(0); 512]
     var e = encoder(scratch[..])
 
@@ -845,10 +1167,27 @@ end client_with_params
 // A server connection for a client whose first Initial was sent to `odcid` from `peer_scid`,
 // receiving on `scid`. The Initial itself is then handed to `receive`.
 private[quic] server_connection(config: &sync Config, scid: ConnectionId, odcid: ConnectionId, peer_scid: ConnectionId) -> Result[&Connection, QuicError]
-    val params = encoded_params(params_of(config.transport, scid, Some(odcid)), true)?
+    val params = encoded_params(server_params(config, scid, odcid, None)?, true)?
 
     server_with_params(config, scid, odcid, peer_scid, params.view())
 end server_connection
+
+// The transport parameters a server receiving on `scid` announces: the client's first Destination
+// Connection ID `odcid`, the Retry's Source Connection ID when it sent one, and the stateless-reset
+// token of `scid` (RFC 9000 §18.2).
+private[quic] server_params(config: &sync Config, scid: ConnectionId, odcid: ConnectionId, retry_scid: Option[ConnectionId]) -> Result[TransportParams, QuicError]
+    var p = params_of(config.transport, scid, Some(odcid))
+
+    p.retry_scid = retry_scid
+
+    val key = config.static_key
+
+    p.stateless_reset_token = reset_token_for(key[..], scid.bytes[..<usize(scid.len)]) match
+        Ok(t) -> Some(t)
+        Err(e) -> return Err(QuicError(e.message))
+
+    Ok(p)
+end server_params
 
 // A server connection announcing `params` as they are.
 private[quic] server_with_params(config: &sync Config, scid: ConnectionId, odcid: ConnectionId, peer_scid: ConnectionId, params: []const u8) -> Result[&Connection, QuicError]

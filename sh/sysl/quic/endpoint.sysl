@@ -1,0 +1,507 @@
+module sh.sysl.quic
+
+// An endpoint: one UDP port's worth of QUIC. It routes each datagram to the connection whose ID it
+// carries, makes a server connection from a client's first Initial, and answers what belongs to no
+// connection with a stateless packet: Version Negotiation for a version it does not speak
+// (RFC 8999, RFC 9000 §6), Retry when its policy asks a client to prove its address (§8.1.2), and a
+// Stateless Reset for a short-header packet of a connection it has no state for (§10.3).
+//
+// **Sans-I/O.** Addresses are the caller's bytes (a `sockaddr`, or anything that tells peers
+// apart); the endpoint compares and returns them and binds them into tokens, and never reads them.
+//
+// One `transmit` loop drives every connection, round-robin over those with something to send.
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// The longest address a caller's `to` must have room for: a `sockaddr_in6`.
+val MAX_ADDR: usize = 28
+
+// How long a Retry token is good for, and a NEW_TOKEN token, in microseconds.
+val RETRY_TOKEN_LIFETIME: u64 = 10_000_000
+val NEW_TOKEN_LIFETIME: u64 = 86_400_000_000
+
+// The longest Stateless Reset sent: a short header's size with a 20-byte ID and a little data. A
+// reset is always shorter than the packet that drew it, so two endpoints cannot loop (§10.3.3).
+val MAX_RESET_LEN: usize = 43
+
+// At most this many Stateless Resets go out in any one second (§10.3).
+val RESETS_PER_SECOND: u32 = 32
+
+// The ECN codepoint of a datagram (RFC 3168), as received or to send.
+enum Ecn derives Eq, Display
+    NotEct
+    Ect1
+    Ect0
+    Ce
+
+// One datagram the caller is to send. The bytes are in the `out` it handed `transmit`; the
+// destination address is in its `to`.
+struct Transmit derives Eq, Display
+    len: usize
+    to_len: usize
+    ecn: Ecn
+    // Set when several datagrams of this size were written back to back (GSO); 0 otherwise.
+    segment: usize
+
+// A connection the endpoint holds, the peer's address, and the IDs routed to it.
+private[quic] struct Slot
+    conn: &Connection
+    peer: Buf[u8]
+    cids: Buf[ConnectionId]
+
+// A stateless packet waiting to go: Version Negotiation, Retry or Stateless Reset.
+private[quic] struct Stateless
+    to: Buf[u8]
+    bytes: Buf[u8]
+
+struct Endpoint
+    private[quic] config: &sync Config
+    private[quic] slots: Buf[Option[Slot]]
+    private[quic] routes: Map[ConnectionId, u32]
+    // Server connections not yet handed to `accept`, oldest first.
+    private[quic] incoming: Buf[u32]
+    private[quic] outbox: Buf[Stateless]
+    // Where the next round-robin `transmit` starts.
+    private[quic] cursor: usize
+    // Seals and opens Retry and NEW_TOKEN tokens; a server's only.
+    private[quic] tokens: Option[TokenKey]
+    // The second Stateless Resets are being counted in, and how many went in it.
+    private[quic] reset_window: u64
+    private[quic] resets_in_window: u32
+    // Datagrams dropped: malformed, unroutable, or refused.
+    private[quic] dropped: u64
+    // Where a datagram is decrypted in place, so the caller's bytes are left as they were.
+    private[quic] scratch: Buf[u8]
+
+    // A datagram arrived from `from`. It is routed, decrypted and acted on now; nothing it holds is
+    // kept past the call. Malformed or unroutable datagrams are dropped, as RFC 9000 asks.
+    receive(*self, now: u64, from: []const u8, ecn: Ecn, datagram: []const u8)
+        var r = reader(datagram)
+
+        val h = parse_header(&r, usize(self.config.cid_len)) match
+            Ok(h) -> h
+            Err(_) ->
+                self.dropped += 1
+                return
+
+        if h.kind == Unsupported
+            self.answer_unsupported(from, h, datagram.len)
+            return
+
+        val routed =
+            connection_id(h.dcid) match
+                Some(cid) -> self.routes.get(cid)
+                None -> None
+
+        routed match
+            Some(slot) -> self.deliver(now, slot, datagram)
+            None ->
+                if h.kind == Initial && self.is_server()
+                    self.accept_initial(now, from, h, datagram)
+                elif h.kind == OneRtt
+                    self.unroutable_short(now, from, h, datagram)
+                else
+                    self.dropped += 1
+
+        self.reap()
+    end receive
+
+    // The next datagram to send, written into `out` (at least 1200 bytes) and its destination into
+    // `to` (at least `MAX_ADDR`). `None`: nothing to send now. Call until `None` after every
+    // `receive`, `timeout` and application call.
+    transmit(*self, now: u64, out: []u8, to: []u8) -> Option[Transmit]
+        while self.outbox.len() > 0
+            val s = self.outbox.remove(0)
+
+            if s.to.len() > to.len || s.bytes.len() > out.len then continue
+
+            for i in 0..<s.bytes.len()
+                out[i] = s.bytes[i]
+
+            for i in 0..<s.to.len()
+                to[i] = s.to[i]
+
+            return Some(Transmit(s.bytes.len(), s.to.len(), Ecn.NotEct, 0))
+        end while
+
+        val n = self.slots.len()
+
+        for k in 0..<n
+            val i = (self.cursor + k) % n
+
+            val slot = self.slots[i] match
+                Some(s) -> s
+                None -> continue
+
+            if slot.peer.len() > to.len then continue
+
+            slot.conn.transmit(now, out) match
+                Some(len) ->
+                    self.cursor = (i + 1) % n
+
+                    for j in 0..<slot.peer.len()
+                        to[j] = slot.peer[j]
+
+                    return Some(Transmit(len, slot.peer.len(), Ecn.NotEct, 0))
+                None -> ()
+        end for
+
+        self.reap()
+        None
+    end transmit
+
+    // When `timeout` must next be called; `None` when nothing is pending.
+    deadline(self) -> Option[u64]
+        var soonest: Option[u64] = None
+
+        for s in self.slots.view()
+            if s is Some(slot)
+                if slot.conn.deadline() is Some(t) then soonest = Some(sooner(soonest, t))
+
+        soonest
+    end deadline
+
+    // Acts on every connection whose deadline has passed.
+    timeout(*self, now: u64)
+        for s in self.slots.view()
+            if s is Some(slot)
+                if slot.conn.deadline() is Some(t)
+                    if t <= now then slot.conn.timeout(now)
+
+        self.reap()
+    end timeout
+
+    // Starts a client connection to `to`, authenticating `server_name`. Its first datagram is ready
+    // for `transmit`.
+    connect(*self, now: u64, to: []const u8, server_name: string) -> Result[&Connection, QuicError]
+        if self.is_server() then return Err(QuicError("a server endpoint does not connect"))
+        if to.len > MAX_ADDR then return Err(QuicError(s"an address is at most ${MAX_ADDR} bytes"))
+
+        val scid = random_cid(usize(self.config.cid_len)).ok_or(QuicError("no random connection ID"))?
+        val dcid = random_cid(MIN_INITIAL_DCID_LEN).ok_or(QuicError("no random connection ID"))?
+        val conn = client_connection(self.config, scid, dcid, server_name)?
+
+        conn.clock = now
+        conn.idle_since = now
+        self.hold(conn, to, scid)
+        Ok(conn)
+    end connect
+
+    // A connection a client opened to this server, once its handshake has begun.
+    accept(*self) -> Option[&Connection]
+        while self.incoming.len() > 0
+            val i = usize(self.incoming.remove(0))
+
+            if self.slots[i] is Some(slot) then return Some(slot.conn)
+
+        None
+    end accept
+
+    // Connections not yet fully closed.
+    open_connections(self) -> usize
+        var n: usize = 0
+
+        for s in self.slots.view()
+            if s.is_some() then n += 1
+
+        n
+    end open_connections
+
+    private is_server(self) -> bool = self.config.tls is ServerTls(_)
+
+    // Hands `datagram` to the connection in `slot`, decrypted in a copy.
+    private deliver(*self, now: u64, slot: u32, datagram: []const u8)
+        val held = self.slots[usize(slot)] match
+            Some(s) -> s
+            None -> return
+
+        self.scratch.clear()
+        self.scratch.extend(datagram)
+        held.conn.receive(now, self.scratch.view_mut())
+    end deliver
+
+    // Puts `conn` in a free slot, talking to `peer`, with `cid` routed to it; answers the slot.
+    private hold(*self, conn: &Connection, peer: []const u8, cid: ConnectionId) -> u32
+        var address: Buf[u8] = buf()
+
+        address.extend(peer)
+
+        var cids: Buf[ConnectionId] = buf()
+
+        cids.push(cid)
+
+        val slot = Slot(conn, address, cids)
+        var i: usize = 0
+
+        while i < self.slots.len() && self.slots[i].is_some()
+            i += 1
+
+        if i == self.slots.len() then self.slots.push(Some(slot)) else self.slots[i] = Some(slot)
+
+        self.routes.put(cid, u32(i))
+        u32(i)
+    end hold
+
+    // Also routes `cid` to the connection in `slot`.
+    private route(*self, slot: u32, cid: ConnectionId)
+        if self.slots[usize(slot)] is Some(s)
+            var held = s
+
+            held.cids.push(cid)
+            self.slots[usize(slot)] = Some(held)
+            self.routes.put(cid, slot)
+    end route
+
+    // Frees the slots of connections that are done, and their routes.
+    private reap(*self)
+        for i in 0..<self.slots.len()
+            val slot = self.slots[i] match
+                Some(s) -> s
+                None -> continue
+
+            if !slot.conn.is_done() then continue
+
+            for cid in slot.cids.view()
+                self.routes.remove(cid)
+
+            self.slots[i] = None
+        end for
+    end reap
+
+    // A long header of a version this end does not speak. A server answers one in a datagram big
+    // enough to be a client's first Initial with Version Negotiation listing version 1, its IDs
+    // echoed swapped (RFC 9000 §6.1); anything else is dropped.
+    private answer_unsupported(*self, from: []const u8, h: Header, size: usize)
+        if !self.is_server() || size < MIN_INITIAL_DATAGRAM || from.len > MAX_ADDR
+            self.dropped += 1
+            return
+
+        var unused = [u8(0); 1]
+
+        if !fill_random(unused[..])
+            self.dropped += 1
+            return
+
+        var out = [u8(0); 600]
+        var e = encoder(out[..])
+        val versions: [1]u32 = [QUIC_V1]
+
+        if put_version_negotiation(&e, unused[0], h.scid, h.dcid, versions[..]) then self.queue(from, e.written()) else self.dropped += 1
+    end answer_unsupported
+
+    // A client's Initial that routes nowhere: a new connection, if it is in a datagram of at least
+    // 1200 bytes with a Destination Connection ID of at least 8 (RFC 9000 §§7.2, 14.1).
+    //
+    // **Tokens.** A Retry token that opens for this address proves it, and names the client's first
+    // Destination Connection ID; one that does not open is dropped with its Initial (§8.1.2 lets a
+    // server discard it), as the client will not take a second Retry. A NEW_TOKEN token that opens
+    // proves the address too; one that does not is ignored. A client whose address is not proved
+    // is sent a Retry when the policy asks for one.
+    private accept_initial(*self, now: u64, from: []const u8, h: Header, datagram: []const u8)
+        if datagram.len < MIN_INITIAL_DATAGRAM || h.dcid.len < MIN_INITIAL_DCID_LEN || from.len > MAX_ADDR
+            self.dropped += 1
+            return
+
+        val dcid = connection_id(h.dcid).unwrap()
+
+        val peer = connection_id(h.scid) match
+            Some(c) -> c
+            None ->
+                self.dropped += 1
+                return
+
+        var validated = false
+        var original = dcid
+        var retry_scid: Option[ConnectionId] = None
+
+        if h.token.len > 0
+            val key = self.token_key() match
+                Some(k) -> k
+                None ->
+                    self.dropped += 1
+                    return
+
+            token_kind(h.token) match
+                Some(RetryToken) ->
+                    key.open(h.token, from, now, RETRY_TOKEN_LIFETIME) match
+                        Ok(v) ->
+                            if v.kind != RetryToken
+                                self.dropped += 1
+                                return
+
+                            validated = true
+                            original = v.odcid
+                            retry_scid = Some(dcid)
+                        Err(_) ->
+                            self.dropped += 1
+                            return
+                Some(NewToken) ->
+                    if key.open(h.token, from, now, NEW_TOKEN_LIFETIME).is_ok() then validated = true
+                None -> ()
+        end if
+
+        if !validated && self.wants_retry()
+            self.send_retry(now, from, dcid, peer)
+            return
+
+        // After a Retry the client already sends to the ID the server chose in it.
+        val scid = retry_scid match
+            Some(s) -> s
+            None ->
+                random_cid(usize(self.config.cid_len)) match
+                    Some(c) -> c
+                    None ->
+                        self.dropped += 1
+                        return
+
+        val made = self.server_for(scid, dcid, original, retry_scid, peer) match
+            Ok(c) -> c
+            Err(_) ->
+                self.dropped += 1
+                return
+
+        made.clock = now
+        made.idle_since = now
+
+        if validated then made.validated = true
+
+        val slot = self.hold(made, from, scid)
+
+        // The client goes on sending to the ID it chose until it hears from the server.
+        if retry_scid.is_none() then self.route(slot, dcid)
+
+        self.incoming.push(slot)
+        self.deliver(now, slot, datagram)
+    end accept_initial
+
+    // A server connection receiving on `scid` for a client at `peer`, whose Initial keys come from
+    // `dcid`, the Initial's own Destination Connection ID.
+    private server_for(self, scid: ConnectionId, dcid: ConnectionId, original: ConnectionId, retry_scid: Option[ConnectionId], peer: ConnectionId) -> Result[&Connection, QuicError]
+        val params = encoded_params(server_params(self.config, scid, original, retry_scid)?, true)?
+
+        server_with_params(self.config, scid, dcid, peer, params.view())
+    end server_for
+
+    // Whether the Retry policy asks a client whose address is unproved for a Retry now.
+    private wants_retry(self) -> bool =
+        self.config.retry match
+            Never -> false
+            Always -> true
+            UnderLoad(n) -> self.handshakes() >= n
+
+    // Server connections whose handshake has not completed.
+    private handshakes(self) -> u32
+        var n = u32(0)
+
+        for s in self.slots.view()
+            if s is Some(slot)
+                if !slot.conn.handshake_complete && !slot.conn.is_done() then n += 1
+
+        n
+    end handshakes
+
+    // Sends a Retry to the client at `from` whose Initial went to `dcid` from `peer`: a fresh Source
+    // Connection ID for it to send to, and a token binding its address and `dcid` (RFC 9000 §8.1.2).
+    private send_retry(*self, now: u64, from: []const u8, dcid: ConnectionId, peer: ConnectionId)
+        val key = self.token_key() match
+            Some(k) -> k
+            None ->
+                self.dropped += 1
+                return
+
+        val scid = random_cid(usize(self.config.cid_len)) match
+            Some(c) -> c
+            None ->
+                self.dropped += 1
+                return
+
+        val token = key.seal_retry(from, dcid, now) match
+            Ok(t) -> t
+            Err(_) ->
+                self.dropped += 1
+                return
+
+        var out = [u8(0); 256]
+        var e = encoder(out[..])
+
+        if put_sealed_retry(&e, peer, scid, token.view(), dcid.bytes[..<usize(dcid.len)]) then self.queue(from, e.written()) else self.dropped += 1
+    end send_retry
+
+    // The token key, made on first use from the static key.
+    private token_key(*self) -> Option[TokenKey]
+        if self.tokens.is_none()
+            val key = self.config.static_key
+
+            self.tokens = token_key(key[..]).ok()
+
+        self.tokens
+    end token_key
+
+    // A short-header datagram that routes nowhere. It may be a Stateless Reset of one of this end's
+    // connections to `from`: the connection whose peer's token it ends in ends. Otherwise this end
+    // has no state for it and answers with a Stateless Reset of its own, rate-limited, shorter than
+    // what drew it, and never to a datagram too short to be followed by a shorter reset (§10.3).
+    private unroutable_short(*self, now: u64, from: []const u8, h: Header, datagram: []const u8)
+        for s in self.slots.view()
+            if s is Some(slot)
+                if slot.peer.view() == from && slot.conn.is_stateless_reset(datagram)
+                    slot.conn.end_now(CloseKind.StatelessReset)
+                    return
+        end for
+
+        if datagram.len <= MIN_RESET_LEN || from.len > MAX_ADDR || !self.reset_allowed(now)
+            self.dropped += 1
+            return
+
+        val key = self.config.static_key
+
+        val token = reset_token_for(key[..], h.dcid) match
+            Ok(t) -> t
+            Err(_) ->
+                self.dropped += 1
+                return
+
+        val len = if datagram.len - 1 < MAX_RESET_LEN then datagram.len - 1 else MAX_RESET_LEN
+        var out = [u8(0); 43]
+
+        if !fill_random(out[..<len - RESET_TOKEN_LEN])
+            self.dropped += 1
+            return
+
+        // It reads as a short header: the fixed bit set, the long-header bit clear.
+        out[0] = out[0] & 0x3f | 0x40
+
+        for i in 0..<RESET_TOKEN_LEN
+            out[len - RESET_TOKEN_LEN + i] = token.bytes[i]
+
+        self.resets_in_window += 1
+        self.queue(from, out[..<len])
+    end unroutable_short
+
+    // Whether another Stateless Reset may go at `now`.
+    private reset_allowed(*self, now: u64) -> bool
+        if now >= self.reset_window + 1_000_000
+            self.reset_window = now
+            self.resets_in_window = 0
+
+        self.resets_in_window < RESETS_PER_SECOND
+    end reset_allowed
+
+    private queue(*self, to: []const u8, bytes: []const u8)
+        var address: Buf[u8] = buf()
+        var copy: Buf[u8] = buf()
+
+        address.extend(to)
+        copy.extend(bytes)
+        self.outbox.push(Stateless(address, copy))
+    end queue
+end Endpoint
+
+// An endpoint serving one socket with `config`: a client's when its TLS context is a client's, a
+// server's otherwise.
+endpoint(config: &sync Config) -> &Endpoint
+    val made: &Endpoint = Endpoint(config, buf(), map(), buf(), buf(), 0, None, 0, 0, 0, buf())
+
+    made
+end endpoint

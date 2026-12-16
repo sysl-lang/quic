@@ -290,7 +290,7 @@ impl Connection
     end ack_delay_of
 
     // The peer's `max_ack_delay`, in microseconds.
-    private peer_max_ack_delay(self) -> u64 =
+    private[quic] peer_max_ack_delay(self) -> u64 =
         self.peer_params match
             Some(p) -> u64(p.max_ack_delay) * 1000
             None -> 25_000
@@ -317,6 +317,7 @@ impl Connection
                     CryptoData(offset, len) -> self.spaces[i].crypto_send.requeue(offset, len)
                     HandshakeDone -> self.handshake_done_pending = true
                     Ack(_) -> ()
+                    Datagram -> self.events.push(Event.DatagramLost)
                     _ -> self.on_stream_frame_lost(f)
         end for
 
@@ -432,12 +433,22 @@ impl Connection
             None -> None
     end set_timer
 
-    // What happens at `now` when the connection's deadline passes: the loss-detection timer fires
-    // if it is due. Delayed ACKs and paced packets go out from `transmit`.
+    // What happens at `now` when the connection's deadline passes: a closing or draining connection
+    // whose three probe timeouts are up is done; an open one whose idle timeout has passed closes
+    // silently (RFC 9000 §10.1); otherwise the loss-detection timer fires if it is due. Delayed ACKs
+    // and paced packets go out from `transmit`.
     private[quic] timeout(*self, now: u64)
         self.clock = now
 
-        if self.phase != Phase.Open then return
+        if self.phase != Phase.Open
+            if self.phase != Phase.Done && now >= self.close_until then self.phase = Phase.Done
+
+            return
+
+        if self.idle_deadline() is Some(t)
+            if now >= t
+                self.end_now(CloseKind.IdleTimeout)
+                return
 
         if self.recovery.timer is Some(t)
             if t <= now then self.on_loss_timeout()

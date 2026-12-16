@@ -10,8 +10,37 @@ module sh.sysl.quic
 // contexts were keyed once, when the keys were derived. Deriving keys and the Retry tag allocate,
 // which happens a handful of times per connection.
 
-import sh.sysl.openssl.{Suite, Aead, Digest, AeadKey, HpKey, Error, aead_key, hp_key, aead_seal, hkdf_extract, hkdf_expand_label, wipe, equal, HP_SAMPLE_LEN, HP_MASK_LEN, AEAD_TAG_LEN}
+import sh.sysl.openssl.{Suite, Aead, Digest, AeadKey, HpKey, Error, aead_key, hp_key, aead_seal, hkdf_extract, hkdf_expand_label, random_bytes, wipe, equal, HP_SAMPLE_LEN, HP_MASK_LEN, AEAD_TAG_LEN}
 import sysl.buf.{Buf, buf}
+
+// The shortest Stateless Reset: a first byte, at least four unpredictable bytes, and the token
+// (RFC 9000 §10.3).
+val MIN_RESET_LEN: usize = 21
+
+// The stateless-reset token of connection ID `cid`: 16 bytes of HKDF-Expand-Label(static_key,
+// "quic reset", cid), an HMAC-SHA256 keyed by the endpoint's static key. The same key and ID give
+// the same token, so an endpoint that lost every connection's state can still reset each one
+// (RFC 9000 §10.3.2), and nobody without the key can make one.
+reset_token_for(static_key: []const u8, cid: []const u8) -> Result[ResetToken, Error]
+    val made = hkdf_expand_label(Digest.Sha256, static_key, "quic reset", cid, RESET_TOKEN_LEN)?
+
+    Ok(reset_token(made.view()).unwrap())
+end reset_token_for
+
+// Whether two stateless-reset tokens are the same, compared in constant time (RFC 9000 §10.3.1).
+equal_tokens(a: []const u8, b: []const u8) -> bool = a.len == b.len && equal(a, b)
+
+// A connection ID of `n` random bytes; `None` when the random source fails.
+random_cid(n: usize) -> Option[ConnectionId]
+    var b = [u8(0); 20]
+
+    if random_bytes(b[..<n]).is_err() then return None
+
+    connection_id(b[..<n])
+end random_cid
+
+// `out` filled with random bytes; `false` when the random source fails.
+fill_random(out: []u8) -> bool = random_bytes(out).is_ok()
 
 // The AEAD tag every QUIC packet ends with: 16 bytes for each of the three suites.
 val PACKET_TAG_LEN: usize = 16

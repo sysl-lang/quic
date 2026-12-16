@@ -1,0 +1,839 @@
+module sh.sysl.quic
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Endpoints talking over a network in memory: routing by connection ID, Version Negotiation,
+// Retry, Stateless Reset after the server loses its state, the idle timeout, closing and draining,
+// and DATAGRAM frames.
+//
+// **The oracles are the RFC's rules read off the wire**: each stateless packet is parsed back from
+// the bytes the endpoint wrote, and every datagram is checked to go to the address its connection's
+// peer sent from.
+
+private val DELAY: u64 = 10_000
+
+// Long enough for a handshake, short of every idle timeout.
+private val SETTLE: u64 = 2_000_000
+
+private val CLIENT_ADDR: string = "client:4433"
+private val SERVER_ADDR: string = "server:443"
+
+// One datagram on the network.
+struct Wire
+    to_server: bool
+    at: u64
+    arrives: u64
+    bytes: Buf[u8]
+
+// A client endpoint and a server endpoint, a fixed one-way delay, and datagrams lost by their index
+// in `log` or while the server is cut off.
+struct Net
+    client: &Endpoint
+    server: &Endpoint
+    now: u64
+    log: Buf[Wire]
+    flights: Buf[Wire]
+    drop: Buf[usize]
+
+    // Runs until nothing is pending before `until`.
+    run(*self, until: u64)
+        for _ in 0..<100_000
+            if !self.step(until) then return
+
+        assert(false, "the network never settled")
+    end run
+
+    step(*self, until: u64) -> bool
+        if self.client.deadline() is Some(t)
+            if t <= self.now then self.client.timeout(self.now)
+
+        if self.server.deadline() is Some(t)
+            if t <= self.now then self.server.timeout(self.now)
+
+        self.flush()
+
+        var next: Option[u64] = None
+
+        if self.flights.len() > 0 then next = Some(self.flights[0].arrives)
+        if self.client.deadline() is Some(t) then next = Some(sooner(next, t))
+        if self.server.deadline() is Some(t) then next = Some(sooner(next, t))
+
+        val at = next match
+            Some(t) -> t
+            None -> return false
+
+        if at > until then return false
+        if at > self.now then self.now = at
+
+        while self.flights.len() > 0 && self.flights[0].arrives <= self.now
+            val f = self.flights.remove(0)
+
+            if f.to_server then self.server.receive(self.now, CLIENT_ADDR.bytes, Ecn.NotEct, f.bytes.view()) else self.client.receive(self.now, SERVER_ADDR.bytes, Ecn.NotEct, f.bytes.view())
+
+        true
+    end step
+
+    flush(*self)
+        loop
+            val a = self.send_from(true)
+            val b = self.send_from(false)
+
+            if !a && !b then break
+        end loop
+    end flush
+
+    private send_from(*self, client: bool) -> bool
+        var out = [u8(0); 1500]
+        var to = [u8(0); 28]
+        val ep = if client then self.client else self.server
+
+        val t = ep.transmit(self.now, out[..], to[..]) match
+            Some(t) -> t
+            None -> return false
+
+        val expected = if client then SERVER_ADDR.bytes else CLIENT_ADDR.bytes
+
+        assert(to[..<t.to_len] == expected, "a datagram goes to the address its peer sent from")
+        assert(t.len <= MAX_DATAGRAM, "no datagram is over 1200 bytes")
+
+        val index = self.log.len()
+        val w = Wire(client, self.now, self.now + DELAY, copy_of(out[..<t.len]))
+
+        self.log.push(Wire(client, self.now, self.now + DELAY, copy_of(out[..<t.len])))
+
+        var lost = false
+
+        for d in self.drop.view()
+            if d == index then lost = true
+
+        if !lost then self.flights.push(w)
+
+        true
+    end send_from
+end Net
+
+private net(client: &sync Config, server: &sync Config) -> Net =
+    Net(endpoint(client), endpoint(server), 0, buf(), buf(), buf())
+
+// A client and server endpoint with one connection made and settled; the client's connection.
+private connected(client: &sync Config, server: &sync Config) -> (Net, &Connection)
+    var n = net(client, server)
+    val c = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    n.run(SETTLE)
+    assert(c.is_established(), "the handshake completed")
+    (n, c)
+end connected
+
+// The type of the first packet in `bytes`.
+private kind_of(bytes: []const u8) -> PacketType
+    var r = reader(bytes)
+
+    parse_header(&r, 8).unwrap().kind
+end kind_of
+
+// Whether any datagram in `log` from the server began with a packet of type `kind`.
+private server_sent(log: []const Wire, kind: PacketType) -> bool
+    for w in log
+        if !w.to_server && kind_of(w.bytes.view()) == kind then return true
+
+    false
+end server_sent
+
+private datagram_transport(size: u64) -> Transport
+    var t = transport()
+
+    t.max_datagram_frame_size = size
+    t
+end datagram_transport
+
+private client_with(t: Transport) -> &sync Config = client_config(client_tls("hq-interop"), t).unwrap()
+
+private server_with(t: Transport) -> &sync Config
+    val k = static_key()
+
+    server_config(server_tls(None), t, k[..]).unwrap()
+end server_with
+
+// The one datagram `ep` has to send now, which it must have.
+private sent_by(ep: &Endpoint, now: u64) -> Buf[u8]
+    var out = [u8(0); 1500]
+    var to = [u8(0); 28]
+    val t = ep.transmit(now, out[..], to[..]).unwrap()
+
+    copy_of(out[..<t.len])
+end sent_by
+
+// How many datagrams `ep` has to send now.
+private drain(ep: &Endpoint, now: u64) -> usize
+    var out = [u8(0); 1500]
+    var to = [u8(0); 28]
+    var n: usize = 0
+
+    while ep.transmit(now, out[..], to[..]).is_some()
+        n += 1
+
+    n
+end drain
+
+// A long header of version `version`, padded to `size` bytes.
+private foreign_initial(version: u32, dcid: ConnectionId, scid: ConnectionId, size: usize) -> Buf[u8]
+    var out = [u8(0); 1500]
+    var e = encoder(out[..])
+
+    assert(e.put_u8(0xc0) && e.put_u32(version) && dcid.put_with_len(&e) && scid.put_with_len(&e), "the header fits")
+
+    copy_of(out[..<size])
+end foreign_initial
+
+// -- routing ---------------------------------------------------------------------------------------
+
+@test
+endpoints_complete_a_handshake_and_hand_the_server_connection_to_accept()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+    val v = n.server.accept().unwrap()
+
+    assert(v.is_established() && v.side() == Side.Server, "the server's connection is established")
+    assert(n.server.accept().is_none(), "one connection is accepted once")
+    assert_eq(n.client.open_connections(), 1)
+    assert_eq(n.server.open_connections(), 1)
+    assert(c.remote_cid == v.local_cid && v.remote_cid == c.local_cid, "each end sends to the ID the other chose")
+end endpoints_complete_a_handshake_and_hand_the_server_connection_to_accept
+
+@test
+two_connections_from_one_address_are_routed_apart_by_connection_id()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+    val a = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+    val b = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    n.run(SETTLE)
+
+    assert(a.is_established() && b.is_established(), "both handshakes completed")
+    assert(a.local_cid != b.local_cid, "each has its own ID")
+    assert_eq(n.server.open_connections(), 2)
+
+    val x = n.server.accept().unwrap()
+    val y = n.server.accept().unwrap()
+
+    assert(x.remote_cid != y.remote_cid, "the server holds two connections")
+end two_connections_from_one_address_are_routed_apart_by_connection_id
+
+@test
+a_short_initial_datagram_makes_no_connection()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+
+    n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    val first = sent_by(n.client, 0)
+
+    n.server.receive(0, CLIENT_ADDR.bytes, Ecn.NotEct, first.view()[..<1199])
+    assert_eq(n.server.open_connections(), 0)
+    assert_eq(drain(n.server, 0), 0)
+
+    n.server.receive(0, CLIENT_ADDR.bytes, Ecn.NotEct, first.view())
+    assert_eq(n.server.open_connections(), 1)
+end a_short_initial_datagram_makes_no_connection
+
+@test
+a_client_endpoint_makes_no_connection_from_an_initial_and_a_server_does_not_connect()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+    val first = foreign_initial(QUIC_V1, cid_of(1, 8), cid_of(2, 8), 1200)
+
+    n.client.receive(0, SERVER_ADDR.bytes, Ecn.NotEct, first.view())
+    assert_eq(n.client.open_connections(), 0)
+    assert(n.server.connect(0, CLIENT_ADDR.bytes, "localhost").is_err(), "a server endpoint does not connect")
+end a_client_endpoint_makes_no_connection_from_an_initial_and_a_server_does_not_connect
+
+// -- Version Negotiation (RFC 8999, RFC 9000 §6) ----------------------------------------------------
+
+@test
+an_unknown_version_draws_version_negotiation_echoing_the_ids()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+    val dcid = cid_of(0xd1, 8)
+    val scid = cid_of(0xc2, 5)
+
+    n.server.receive(0, CLIENT_ADDR.bytes, Ecn.NotEct, foreign_initial(0x0a0a0a0a, dcid, scid, 1200).view())
+
+    val vn = sent_by(n.server, 0)
+    var r = reader(vn.view())
+    val h = parse_header(&r, 8).unwrap()
+
+    assert(h.kind == VersionNegotiation, "a Version Negotiation packet")
+    assert(vn[0] & 0x80 != 0, "a long header")
+    assert(h.dcid == scid.bytes[..<5] && h.scid == dcid.bytes[..<8], "the client's IDs, swapped")
+    assert(h.version_count() == 1 && h.version_at(0) == QUIC_V1, "it lists version 1")
+    assert_eq(n.server.open_connections(), 0)
+end an_unknown_version_draws_version_negotiation_echoing_the_ids
+
+@test
+no_version_negotiation_for_a_small_datagram_or_from_a_client()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+    val d = foreign_initial(0x0a0a0a0a, cid_of(1, 8), cid_of(2, 8), 1199)
+
+    n.server.receive(0, CLIENT_ADDR.bytes, Ecn.NotEct, d.view())
+    assert_eq(drain(n.server, 0), 0)
+
+    val big = foreign_initial(0x0a0a0a0a, cid_of(1, 8), cid_of(2, 8), 1200)
+
+    n.client.receive(0, SERVER_ADDR.bytes, Ecn.NotEct, big.view())
+    assert_eq(drain(n.client, 0), 0)
+end no_version_negotiation_for_a_small_datagram_or_from_a_client
+
+// A Version Negotiation packet to client `c` listing `version`, echoing `dcid` and `scid`.
+private vn_to(dcid: ConnectionId, scid: ConnectionId, version: u32) -> Buf[u8]
+    var out = [u8(0); 200]
+    var e = encoder(out[..])
+    val versions: [1]u32 = [version]
+
+    assert(put_version_negotiation(&e, 0x2a, dcid.bytes[..<usize(dcid.len)], scid.bytes[..<usize(scid.len)], versions[..]), "it fits")
+    copy_of(e.written())
+end vn_to
+
+@test
+version_negotiation_without_version_one_ends_the_client_connection()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+    val c = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    n.client.receive(1, SERVER_ADDR.bytes, Ecn.NotEct, vn_to(c.local_cid, c.original_dcid, 0x0a0a0a0a).view())
+
+    val why = closed(c)
+
+    assert(why.kind == CloseKind.VersionMismatch && !why.by_peer, "the connection ended for want of a version")
+    assert_eq(n.client.open_connections(), 0)
+    assert_eq(drain(n.client, 1), 0)
+end version_negotiation_without_version_one_ends_the_client_connection
+
+@test
+version_negotiation_listing_version_one_or_with_wrong_ids_is_ignored()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+    val c = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    n.client.receive(1, SERVER_ADDR.bytes, Ecn.NotEct, vn_to(c.local_cid, c.original_dcid, QUIC_V1).view())
+    n.client.receive(1, SERVER_ADDR.bytes, Ecn.NotEct, vn_to(c.local_cid, cid_of(9, 8), 0x0a0a0a0a).view())
+
+    assert(c.phase == Phase.Open, "still connecting")
+    assert_eq(n.client.open_connections(), 1)
+end version_negotiation_listing_version_one_or_with_wrong_ids_is_ignored
+
+@test
+version_negotiation_after_the_server_was_heard_is_ignored()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+
+    n.client.receive(n.now, SERVER_ADDR.bytes, Ecn.NotEct, vn_to(c.local_cid, c.original_dcid, 0x0a0a0a0a).view())
+    assert(c.is_established(), "still established")
+end version_negotiation_after_the_server_was_heard_is_ignored
+
+// -- Retry (RFC 9000 §8.1.2, §17.2.5) --------------------------------------------------------------
+
+@test
+a_retrying_server_completes_the_handshake_after_one_retry()
+    var (n, c) = connected(client_cfg("hq-interop"), retrying(server_cfg(None), RetryPolicy.Always))
+    val v = n.server.accept().unwrap()
+
+    assert(server_sent(n.log.view(), Retry), "the server sent a Retry")
+    assert(c.retry_scid == Some(c.remote_cid), "the client sends to the ID the Retry chose")
+    assert(v.validated, "the Retry token proved the client's address")
+    assert(v.peer_params.is_some() && c.peer_params.unwrap().retry_scid == c.retry_scid, "the server named the Retry's ID")
+    assert(c.peer_params.unwrap().original_dcid == Some(c.original_dcid), "and the client's first ID")
+    assert_eq(n.server.open_connections(), 1)
+end a_retrying_server_completes_the_handshake_after_one_retry
+
+// The Retry a retrying server answers client endpoint `ep`'s first datagram with, and the server.
+private first_retry(n: *Net) -> Buf[u8]
+    val first = sent_by(n.client, 0)
+
+    n.server.receive(0, CLIENT_ADDR.bytes, Ecn.NotEct, first.view())
+
+    val retry = sent_by(n.server, 0)
+
+    assert(kind_of(retry.view()) == Retry, "a Retry")
+    retry
+end first_retry
+
+@test
+a_retry_with_a_bad_tag_or_a_second_retry_is_ignored()
+    var n = net(client_cfg("hq-interop"), retrying(server_cfg(None), RetryPolicy.Always))
+    val c = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+    val retry = first_retry(&n)
+    var bad = copy_of(retry.view())
+
+    bad[bad.len() - 1] ^= 1
+    n.client.receive(1, SERVER_ADDR.bytes, Ecn.NotEct, bad.view())
+    assert(c.retry_scid.is_none(), "a Retry whose tag does not verify is dropped")
+
+    n.client.receive(1, SERVER_ADDR.bytes, Ecn.NotEct, retry.view())
+
+    val taken = c.retry_scid
+
+    assert(taken.is_some(), "the Retry is taken")
+    assert(drain(n.client, 1) > 0, "the Initial goes again")
+
+    // A second Retry, which the server makes for the same first Initial, is not taken.
+    val again = first_retry(&n)
+
+    n.client.receive(2, SERVER_ADDR.bytes, Ecn.NotEct, again.view())
+    assert(c.retry_scid == taken, "only one Retry is taken")
+end a_retry_with_a_bad_tag_or_a_second_retry_is_ignored
+
+@test
+a_retry_token_from_another_address_is_refused()
+    var n = net(client_cfg("hq-interop"), retrying(server_cfg(None), RetryPolicy.Always))
+
+    n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    val retry = first_retry(&n)
+
+    n.client.receive(1, SERVER_ADDR.bytes, Ecn.NotEct, retry.view())
+
+    val second = sent_by(n.client, 1)
+
+    n.server.receive(2, "elsewhere:1".bytes, Ecn.NotEct, second.view())
+    assert_eq(n.server.open_connections(), 0)
+    assert_eq(drain(n.server, 2), 0)
+
+    n.server.receive(2, CLIENT_ADDR.bytes, Ecn.NotEct, second.view())
+    assert_eq(n.server.open_connections(), 1)
+    assert(n.server.accept().unwrap().validated, "the token proved the address")
+end a_retry_token_from_another_address_is_refused
+
+@test
+a_retry_token_past_its_lifetime_is_refused()
+    var n = net(client_cfg("hq-interop"), retrying(server_cfg(None), RetryPolicy.Always))
+
+    n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    val retry = first_retry(&n)
+
+    n.client.receive(1, SERVER_ADDR.bytes, Ecn.NotEct, retry.view())
+
+    val second = sent_by(n.client, 1)
+
+    n.server.receive(RETRY_TOKEN_LIFETIME + 1, CLIENT_ADDR.bytes, Ecn.NotEct, second.view())
+    assert_eq(n.server.open_connections(), 0)
+end a_retry_token_past_its_lifetime_is_refused
+
+@test
+under_load_retries_only_once_the_handshakes_reach_the_limit()
+    var n = net(client_cfg("hq-interop"), retrying(server_cfg(None), RetryPolicy.UnderLoad(1)))
+
+    n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    val a = sent_by(n.client, 0)
+
+    n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    val b = sent_by(n.client, 0)
+
+    n.server.receive(0, CLIENT_ADDR.bytes, Ecn.NotEct, a.view())
+    assert_eq(n.server.open_connections(), 1)
+    assert(kind_of(sent_by(n.server, 0).view()) == Initial, "the first client is answered")
+
+    drain(n.server, 0)
+    n.server.receive(0, CLIENT_ADDR.bytes, Ecn.NotEct, b.view())
+    assert_eq(n.server.open_connections(), 1)
+    assert(kind_of(sent_by(n.server, 0).view()) == Retry, "the second, with one handshake running, is sent a Retry")
+end under_load_retries_only_once_the_handshakes_reach_the_limit
+
+// -- Stateless Reset (RFC 9000 §10.3) ---------------------------------------------------------------
+
+@test
+a_server_that_lost_its_state_resets_the_client()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+
+    // The server restarts: same static key, no connections.
+    n.server = endpoint(server_cfg(None))
+
+    val id = c.open_bidi().unwrap()
+
+    c.write(id, "after the restart".bytes, true).unwrap()
+
+    val before = n.log.len()
+
+    n.run(n.now + SETTLE)
+
+    val why = closed(c)
+
+    assert(why.kind == CloseKind.StatelessReset && why.code == 0, "the client saw a Stateless Reset")
+    assert_eq(n.client.open_connections(), 0)
+
+    // The reset was shorter than what drew it.
+    var asked: usize = 0
+    var reset: usize = 0
+
+    for i in before..<n.log.len()
+        if n.log[i].to_server && asked == 0 then asked = n.log[i].bytes.len()
+        if !n.log[i].to_server && reset == 0 then reset = n.log[i].bytes.len()
+
+    assert(reset >= MIN_RESET_LEN && reset < asked, s"a reset of ${reset} bytes for a datagram of ${asked}")
+end a_server_that_lost_its_state_resets_the_client
+
+@test
+a_reset_from_another_address_or_with_another_token_is_ignored()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+    val key = static_key()
+    val token = reset_token_for(key[..], c.remote_cid.bytes[..<usize(c.remote_cid.len)]).unwrap()
+    var reset = [u8(0x41); 30]
+
+    for i in 0..<16
+        reset[14 + i] = token.bytes[i]
+
+    n.client.receive(n.now, "elsewhere:1".bytes, Ecn.NotEct, reset[..])
+    assert(c.is_established(), "a reset from another address is not this connection's")
+
+    var wrong = reset
+
+    wrong[29] ^= 1
+    n.client.receive(n.now, SERVER_ADDR.bytes, Ecn.NotEct, wrong[..])
+    assert(c.is_established(), "a reset with another token is not this connection's")
+
+    n.client.receive(n.now, SERVER_ADDR.bytes, Ecn.NotEct, reset[..])
+    assert(closed(c).kind == CloseKind.StatelessReset, "the real one ends it")
+end a_reset_from_another_address_or_with_another_token_is_ignored
+
+@test
+a_reset_routed_to_the_connection_by_its_id_ends_it()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+    val key = static_key()
+    val token = reset_token_for(key[..], c.remote_cid.bytes[..<usize(c.remote_cid.len)]).unwrap()
+    var reset = [u8(0x41); 40]
+
+    // It happens to carry the client's own ID where a short header's would be.
+    for i in 0..<8
+        reset[1 + i] = c.local_cid.bytes[i]
+
+    for i in 0..<16
+        reset[24 + i] = token.bytes[i]
+
+    n.client.receive(n.now, SERVER_ADDR.bytes, Ecn.NotEct, reset[..])
+    assert(closed(c).kind == CloseKind.StatelessReset, "the reset is recognised")
+end a_reset_routed_to_the_connection_by_its_id_ends_it
+
+@test
+no_reset_answers_a_datagram_too_short_to_be_answered_shorter()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+    var short = [u8(0x41); 21]
+
+    n.server.receive(0, CLIENT_ADDR.bytes, Ecn.NotEct, short[..])
+    assert_eq(drain(n.server, 0), 0)
+
+    var longer = [u8(0x41); 22]
+
+    n.server.receive(0, CLIENT_ADDR.bytes, Ecn.NotEct, longer[..])
+
+    val reset = sent_by(n.server, 0)
+
+    assert_eq(reset.len(), 21)
+    assert(reset[0] & 0xc0 == 0x40, "it reads as a short header")
+
+    val key = static_key()
+    val token = reset_token_for(key[..], longer[1..<9]).unwrap()
+
+    assert(reset.view()[5..] == token.bytes[..], "it ends in the token of the ID it was sent to")
+end no_reset_answers_a_datagram_too_short_to_be_answered_shorter
+
+@test
+resets_are_limited_per_second_and_capped_in_size()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+    var big = [u8(0x41); 1200]
+
+    for _ in 0..<40
+        n.server.receive(0, CLIENT_ADDR.bytes, Ecn.NotEct, big[..])
+
+    var out = [u8(0); 1500]
+    var to = [u8(0); 28]
+    var count: u32 = 0
+
+    loop
+        n.server.transmit(0, out[..], to[..]) match
+            Some(t) ->
+                assert_eq(t.len, MAX_RESET_LEN)
+                count += 1
+            None -> break
+    end loop
+
+    assert_eq(count, RESETS_PER_SECOND)
+
+    n.server.receive(1_000_000, CLIENT_ADDR.bytes, Ecn.NotEct, big[..])
+    assert_eq(drain(n.server, 1_000_000), 1)
+end resets_are_limited_per_second_and_capped_in_size
+
+// -- the idle timeout (RFC 9000 §10.1) --------------------------------------------------------------
+
+// Steps `n` until connection `c` is done, answering when it was.
+private done_at(n: *Net, c: &Connection, until: u64) -> u64
+    while !c.is_done()
+        if !n.step(until) then break
+
+    n.now
+end done_at
+
+@test
+a_quiet_connection_closes_at_the_idle_timeout_at_both_ends()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+    val v = n.server.accept().unwrap()
+    val last = n.now
+    val at = done_at(&n, c, 120_000_000)
+
+    assert(closed(c).kind == CloseKind.IdleTimeout, "the client timed out")
+    assert(at >= 30_000_000 && at <= last + 30_000_000, s"closed at ${at}")
+
+    done_at(&n, v, 120_000_000)
+    assert(closed(v).kind == CloseKind.IdleTimeout, "the server timed out")
+    assert_eq(n.client.open_connections(), 0)
+    assert_eq(n.server.open_connections(), 0)
+end a_quiet_connection_closes_at_the_idle_timeout_at_both_ends
+
+@test
+the_shorter_of_the_two_idle_timeouts_applies()
+    var t = transport()
+
+    t.max_idle_timeout_ms = 5_000
+
+    var (n, c) = connected(client_with(t), server_cfg(None))
+    val v = n.server.accept().unwrap()
+    val at = done_at(&n, v, 120_000_000)
+
+    assert(closed(v).kind == CloseKind.IdleTimeout, "the server timed out")
+    assert(at <= 6_000_000, s"at the client's 5 s, not the server's 30: ${at}")
+end the_shorter_of_the_two_idle_timeouts_applies
+
+@test
+the_idle_timeout_is_at_least_three_probe_timeouts()
+    var t = transport()
+
+    t.max_idle_timeout_ms = 1
+
+    var (n, c) = connected(client_with(t), server_cfg(None))
+    val start = n.now
+    val at = done_at(&n, c, 120_000_000)
+
+    assert(at - start >= 3 * c.pto_period(), "never sooner than three probe timeouts")
+end the_idle_timeout_is_at_least_three_probe_timeouts
+
+@test
+with_no_idle_timeout_on_either_end_a_quiet_connection_stays()
+    var t = transport()
+
+    t.max_idle_timeout_ms = 0
+
+    val k = static_key()
+    var (n, c) = connected(client_with(t), server_config(server_tls(None), t, k[..]).unwrap())
+
+    n.run(n.now + 100_000_000)
+    assert(c.is_established(), "still established after 100 s")
+    assert(c.deadline().is_none(), "nothing is timed")
+end with_no_idle_timeout_on_either_end_a_quiet_connection_stays
+
+@test
+traffic_restarts_the_idle_timeout()
+    var t = transport()
+
+    t.max_idle_timeout_ms = 5_000
+
+    var (n, c) = connected(client_with(t), server_cfg(None))
+    val id = c.open_bidi().unwrap()
+
+    // Something every 3 s for 12 s, each answered.
+    for k in 1..<5
+        n.run(n.now + 3_000_000)
+        c.write(id, "ping".bytes, false).unwrap()
+
+    n.run(n.now + 1_000_000)
+    assert(c.is_established(), "traffic kept it open past 5 s")
+end traffic_restarts_the_idle_timeout
+
+// -- closing and draining (RFC 9000 §10.2) ----------------------------------------------------------
+
+@test
+an_application_close_reaches_the_peer_and_both_ends_free_the_connection()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+    val v = n.server.accept().unwrap()
+
+    c.close(7, "bye")
+
+    val mine = closed(c)
+
+    assert(!mine.by_peer && mine.application && mine.code == 7 && mine.reason == "bye", "the client closed")
+    assert(c.deadline() == Some(c.close_until), "it closes for three probe timeouts")
+
+    n.run(n.now + SETTLE)
+
+    val theirs = closed(v)
+
+    assert(theirs.by_peer && theirs.application && theirs.code == 7 && theirs.reason == "bye", "the server heard the code and reason")
+    assert(c.is_done() && v.is_done(), "both ends are done")
+    assert_eq(n.client.open_connections(), 0)
+    assert_eq(n.server.open_connections(), 0)
+end an_application_close_reaches_the_peer_and_both_ends_free_the_connection
+
+@test
+an_application_close_before_the_handshake_hides_the_code()
+    var n = net(client_cfg("hq-interop"), server_cfg(None))
+    val c = n.client.connect(0, SERVER_ADDR.bytes, "localhost").unwrap()
+
+    // The ClientHello reaches the server; the client closes before hearing back.
+    n.flush()
+    c.close(7, "secret")
+    n.run(SETTLE)
+
+    val v = n.server.accept().unwrap()
+    val theirs = closed(v)
+
+    assert(theirs.by_peer && !theirs.application, "a transport close")
+    assert_eq(theirs.code, u64(TransportError.ApplicationError.code()))
+    assert(theirs.reason == "", "with no reason")
+end an_application_close_before_the_handshake_hides_the_code
+
+@test
+a_closed_connection_answers_with_its_close_rate_limited()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+
+    c.close(1, "")
+    assert_eq(drain(n.client, n.now), 1)
+
+    var junk = [u8(0x41); 40]
+
+    for i in 0..<8
+        junk[1 + i] = c.local_cid.bytes[i]
+
+    var answers: Buf[usize] = buf()
+
+    for _ in 0..<8
+        n.client.receive(n.now, SERVER_ADDR.bytes, Ecn.NotEct, junk[..])
+        answers.push(drain(n.client, n.now))
+
+    // The 1st, 2nd, 4th and 8th are answered.
+    assert(answers.view() == [usize(1), 1, 0, 1, 0, 0, 0, 1][..], s"answers ${answers}")
+end a_closed_connection_answers_with_its_close_rate_limited
+
+@test
+a_draining_connection_sends_nothing()
+    var (n, c) = connected(client_cfg("hq-interop"), server_cfg(None))
+    val v = n.server.accept().unwrap()
+
+    v.close(3, "")
+    n.run(n.now + DELAY * 3)
+
+    assert(closed(c).by_peer, "the client heard the close")
+    assert(c.phase == Phase.Draining, "and drains")
+
+    val id = c.open_bidi()
+
+    assert(drain(n.client, n.now) == 0, "sending nothing")
+    assert(c.send_datagram("x".bytes) == Err(DatagramError.ConnectionClosed), "and taking no datagram")
+end a_draining_connection_sends_nothing
+
+// -- DATAGRAM frames (RFC 9221) ---------------------------------------------------------------------
+
+@test
+a_datagram_is_delivered_as_an_event()
+    var (n, c) = connected(client_with(datagram_transport(1200)), server_with(datagram_transport(1200)))
+    val v = n.server.accept().unwrap()
+
+    events_of(v)
+    c.send_datagram("hello".bytes).unwrap()
+    v.send_datagram("there".bytes).unwrap()
+    n.run(n.now + SETTLE)
+
+    val se = events_of(v)
+    val ce = events_of(c)
+
+    assert(se.len() == 1 && se[0] == Event.Datagram(copy_of("hello".bytes)), s"the server got ${se}")
+    assert(ce.len() == 1 && ce[0] == Event.Datagram(copy_of("there".bytes)), s"the client got ${ce}")
+end a_datagram_is_delivered_as_an_event
+
+@test
+a_datagram_the_peer_cannot_take_is_refused()
+    var (n, c) = connected(client_with(datagram_transport(1200)), server_cfg(None))
+
+    assert_eq(c.max_datagram(), 0)
+    assert(c.send_datagram("x".bytes) == Err(DatagramError.Disabled), "the server takes none")
+
+    val (m, d) = connected(client_with(datagram_transport(1200)), server_with(datagram_transport(100)))
+    val most = d.max_datagram()
+
+    assert_eq(most, 97)
+    assert(d.send_datagram(copy_of([u8(1); 97][..]).view()).is_ok(), "the largest fits")
+    assert(d.send_datagram(copy_of([u8(1); 98][..]).view()) == Err(DatagramError.TooLarge), "one byte more does not")
+end a_datagram_the_peer_cannot_take_is_refused
+
+@test
+a_datagram_never_exceeds_a_packet_even_when_the_peer_takes_more()
+    val (n, c) = connected(client_with(datagram_transport(1200)), server_with(datagram_transport(65535)))
+    val most = c.max_datagram()
+    var big: Buf[u8] = buf()
+
+    for _ in 0..<most
+        big.push(7)
+
+    assert(most < MAX_DATAGRAM && c.send_datagram(big.view()).is_ok(), "the largest that fits a packet")
+    big.push(7)
+    assert(c.send_datagram(big.view()) == Err(DatagramError.TooLarge), "one byte more is too large")
+end a_datagram_never_exceeds_a_packet_even_when_the_peer_takes_more
+
+@test
+the_datagram_queue_is_bounded()
+    var (n, c) = connected(client_with(datagram_transport(1200)), server_with(datagram_transport(1200)))
+
+    for _ in 0..<DATAGRAM_QUEUE
+        c.send_datagram("x".bytes).unwrap()
+
+    assert(c.send_datagram("x".bytes) == Err(DatagramError.Full), "the queue is full")
+end the_datagram_queue_is_bounded
+
+@test
+a_lost_datagram_is_reported_and_not_sent_again()
+    var (n, c) = connected(client_with(datagram_transport(1200)), server_with(datagram_transport(1200)))
+    val v = n.server.accept().unwrap()
+
+    events_of(c)
+    events_of(v)
+    c.send_datagram("lost".bytes).unwrap()
+    n.drop.push(n.log.len())
+
+    val id = c.open_bidi().unwrap()
+
+    // Later packets make the loss detectable.
+    for _ in 0..<4
+        c.write(id, "more".bytes, false).unwrap()
+        n.run(n.now + 50_000)
+
+    n.run(n.now + SETTLE)
+
+    var lost = 0
+    var got = 0
+
+    for e in events_of(c).view()
+        if e == Event.DatagramLost then lost += 1
+
+    for e in events_of(v).view()
+        if e is Datagram(_) then got += 1
+
+    assert(lost == 1 && got == 0, s"lost ${lost}, delivered ${got}")
+end a_lost_datagram_is_reported_and_not_sent_again
+
+@test
+a_datagram_frame_to_an_end_that_takes_none_is_a_protocol_violation()
+    var s = sim(new_client(client_with(datagram_transport(1200))), server_cfg(None), DELAY)
+
+    s.run(SETTLE)
+    inject(&s, true, [u8(0x31), 2, 1, 2][..])
+    s.run(s.now + SETTLE)
+    assert_eq(closed(s.srv()).code, 0x0a)
+end a_datagram_frame_to_an_end_that_takes_none_is_a_protocol_violation
+
+@test
+a_datagram_frame_larger_than_announced_is_a_protocol_violation()
+    var s = sim(new_client(client_with(datagram_transport(1200))), server_with(datagram_transport(10)), DELAY)
+
+    s.run(SETTLE)
+
+    // Type, a one-byte length and eight bytes: ten, which is allowed.
+    inject(&s, true, [u8(0x31), 8, 1, 2, 3, 4, 5, 6, 7, 8][..])
+    assert(s.srv().is_established(), "a frame of exactly the limit is taken")
+
+    inject(&s, true, [u8(0x31), 9, 1, 2, 3, 4, 5, 6, 7, 8, 9][..])
+    s.run(s.now + SETTLE)
+    assert_eq(closed(s.srv()).code, 0x0a)
+end a_datagram_frame_larger_than_announced_is_a_protocol_violation

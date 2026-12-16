@@ -246,9 +246,9 @@ impl Connection
 
         if self.role == Side.Client
             // The server names the Destination Connection ID the client first chose, and a Retry's
-            // Source Connection ID only when it sent one, which this version does not take.
+            // Source Connection ID exactly when it sent one.
             if p.original_dcid != Some(self.original_dcid) then return Err(TransportParameterError)
-            if p.retry_scid.is_some() then return Err(TransportParameterError)
+            if p.retry_scid != self.retry_scid then return Err(TransportParameterError)
 
         self.peer_params = Some(p)
         self.on_stream_params(p)

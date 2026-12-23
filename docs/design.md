@@ -16,8 +16,9 @@ These are settled and are not reopened here:
 - licences are permissive only. Nothing is copied from GPL or LGPL sources, and nothing is tested
   against them.
 
-Module root: `sh.sysl.quic`. Repo: `sysl-lang/quic`. Floor: sysl 0.20.1, the compiler every probe below
-was run with. OpenSSL: **3.5 or later**, because `SSL_set_quic_tls_cbs` first appears in 3.5. This
+Module root: `sh.sysl.quic`. Repo: `sysl-lang/quic`. Floor: sysl 0.21.0, the first release in which a name
+bound to a whole struct is not counted as a holder of the references inside it, which the endpoint's
+test for a dropped connection relies on. The probes below were run with sysl 0.20.1. OpenSSL: **3.5 or later**, because `SSL_set_quic_tls_cbs` first appears in 3.5. This
 machine has 3.5.10.
 
 ---
@@ -458,7 +459,8 @@ module derives keys, IVs and HP keys from them, so the suite must be known when 
    `'pick' keeps its parameter 'arg' (it is stored in '*out'), and its address is taken`. So
    `ctx_set_alpn_select_cb`'s type should mark the parameter, and the cast should go.
 
-Items 1–7 make **openssl 0.7.0**. This package depends on that tag.
+Items 1–7 make **openssl 0.7.0**. This package depends on **openssl 0.7.1**, the same surface with
+the `*const` externs sysl 0.21.0 asks for.
 
 ---
 

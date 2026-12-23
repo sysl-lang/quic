@@ -410,12 +410,9 @@ struct Endpoint
 
     // Whether the connection in slot `i` was handed to the application and nothing but the endpoint
     // holds it now.
-    //
-    // The connection is bound by its own pattern: sysl 0.20.1 counts a name bound to the whole
-    // `Slot` as a holder, so `s.conn.is_unique()` would never answer true.
     private orphaned(*self, i: usize) -> bool =
         self.slots[i] match
-            Some(Slot(conn, _, _, _, handed)) -> handed && conn.is_unique()
+            Some(s) -> s.handed && s.conn.is_unique()
             None -> false
 
     // Puts the heap's deadline for slot `i` right: pushes the connection's when it has moved.
